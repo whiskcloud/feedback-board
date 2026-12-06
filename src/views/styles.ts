@@ -154,10 +154,9 @@ a.tag:hover { color: var(--ink); }
 .mini-log a { text-decoration: none; font-weight: 620; display: block; line-height: 1.35; }
 .mini-log a:hover { color: var(--accent-ink); }
 .mini-log time { color: var(--muted); font-size: .82rem; }
-.cta-card { background: linear-gradient(135deg, color-mix(in oklab, var(--accent) 92%, white), var(--accent)); color: var(--on-accent); border: 0; position: relative; overflow: hidden; }
+.cta-card { background: var(--accent); color: var(--on-accent); border: 0; position: relative; overflow: hidden; }
 .cta-card h3 { color: inherit; opacity: .8; }
 .cta-card p { margin: 0 0 14px; font-weight: 600; font-size: 1.05rem; line-height: 1.4; }
-.cta-card::after { content: ""; position: absolute; right: -40px; bottom: -40px; width: 140px; height: 140px; border-radius: 50%; background: rgb(255 255 255 / .12); }
 .cta-card .btn { position: relative; z-index: 1; }
 
 /* Idea page */
