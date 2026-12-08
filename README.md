@@ -10,7 +10,7 @@ A feedback board, public roadmap and changelog for your product. Customers post 
 
 Paste this into Claude Code, Codex, Cursor or any coding agent:
 
-> Read https://whisk.run/skill. Then clone https://github.com/Whisk-Hosting/feedback-board, deploy it to Whisk as a new app, and give me its address.
+> Read https://whisk.run/skill. Then clone https://github.com/whiskcloud/feedback-board, deploy it to Whisk as a new app, and give me its address.
 
 Your agent signs you up to Whisk if you're new, deploys the app, and gives you its address. It comes with sample data so every screen has something to show.
 
