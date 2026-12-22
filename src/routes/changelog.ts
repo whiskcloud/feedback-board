@@ -1,89 +1,111 @@
-//purity:shell
-import type { Context, Hono } from "hono";
+import type { Hono } from "hono";
 import { createEntry, saveEntry } from "../actions.js";
-import { asSystem } from "../db.js";
-import { canModerate, entryFor, isTeam, type Post } from "../model.js";
-import * as store from "../store.js";
+import { flash, forbidden, notFound, redirect, type Answer, type On, type PageHandler, type PageRequest } from "../answers.js";
 import { entryValues, posInt } from "../input.js";
-import { changelogPage, entryForm, entryPage, type EntryForm } from "../views/changelog.js";
-import { as, flash, forbidden, idParam, notFound, render, viewer } from "../web.js";
+import { canModerate, entryFor, isTeam, type Entry, type Post, type Viewer } from "../model.js";
+import { series, type Io } from "../ports.js";
+import type { Tx } from "../db.js";
+import { changelogPage, entryForm, entryPage } from "../views/changelog.js";
 
-const candidates = (posts: readonly Post[], linked: readonly number[]) =>
+const idOf = (req: PageRequest) => posInt(req.param("id"));
+
+export const candidates = (posts: readonly Post[], linked: readonly number[]) =>
   posts.filter((p) => linked.includes(p.id) || (!p.hidden && p.status !== "closed" && p.status !== "shipped")).toSorted((a, b) => Number(linked.includes(b.id)) - Number(linked.includes(a.id)) || b.vote_count - a.vote_count);
 
-const submitted = async (c: Context): Promise<EntryForm & { publish: boolean }> => entryValues(await c.req.parseBody({ all: true }));
+const submitted = (req: PageRequest) => req.formAll().then(entryValues);
 
-export const changelogRoutes = (app: Hono) => {
-  app.get("/changelog", async (c) => {
-    const v = viewer(c);
-    const [s, entries, links, posts] = await as(c, async (tx) => {
-      const entries = await store.entries(tx, isTeam(v));
-      const links = await store.entryPostIds(tx, entries.map((e) => e.id));
-      return [await store.settings(tx), entries, links, await store.postsByIds(tx, [...new Set(links.map((l) => l.post_id))])] as const;
+const staffOnly =
+  (next: PageHandler): PageHandler =>
+  (io, req) =>
+    canModerate(req.v) ? next(io, req) : forbidden();
+
+const loadChangelog = (io: Io, tx: Tx, v: Viewer) =>
+  io.store.entries(tx, isTeam(v)).then((entries) =>
+    io.store
+      .entryPostIds(tx, entries.map((e) => e.id))
+      .then((links) =>
+        series(() => io.store.settings(tx), () => io.store.postsByIds(tx, [...new Set(links.map((l) => l.post_id))])).then(([s, posts]) => ({ s, entries, links, posts })),
+      ),
+  );
+
+const changelog: PageHandler = (io, req) =>
+  io
+    .as(req.v, (tx) => loadChangelog(io, tx, req.v))
+    .then(({ s, entries, links, posts }) => {
+      const byId = new Map(posts.filter((p) => !p.hidden).map((p) => [p.id, p]));
+      const postsFor = (id: number) => links.filter((l) => l.entry_id === id).flatMap((l) => byId.get(l.post_id) ?? []);
+      return { title: "Changelog", body: changelogPage(s, req.v, entries, postsFor, flash(req)), section: "changelog" };
     });
-    const byId = new Map(posts.filter((p) => !p.hidden).map((p) => [p.id, p]));
-    const postsFor = (id: number) => links.filter((l) => l.entry_id === id).flatMap((l) => byId.get(l.post_id) ?? []);
-    return render(c, "Changelog", changelogPage(s, v, entries, postsFor, flash(c)), { section: "changelog" });
+
+const newEntry = staffOnly((io, req) =>
+  io.as(req.v, io.store.allPosts).then((posts) => {
+    const pre = posInt(req.query("post"));
+    const linked = pre ? [pre] : [];
+    return { title: "New entry", body: entryForm({ values: { title: "", body: "", label: "new", posts: linked }, candidates: candidates(posts, linked) }), section: "changelog" };
+  }),
+);
+
+const untitled = (io: Io, req: PageRequest, title: string, values: ReturnType<typeof entryValues>, entry?: Entry): Promise<Answer> =>
+  io.as(req.v, io.store.allPosts).then((posts) => ({ title, body: entryForm({ entry, values, candidates: candidates(posts, values.posts), error: "Give it a title." }), status: 400 }));
+
+const addEntry = staffOnly((io, req) =>
+  submitted(req).then((values) => {
+    if (!values.title) return untitled(io, req, "New entry", values);
+    return createEntry(io, req.v, values, values.publish).then((entry) => redirect(values.publish ? `/changelog/${entry.slug}?ok=published` : "/changelog?ok=saved"));
+  }),
+);
+
+const loadForEditing = (io: Io, tx: Tx, entry: Entry) =>
+  series(() => io.store.entryPostIds(tx, [entry.id]), () => io.store.allPosts(tx)).then(([links, posts]) => ({ entry, linked: links.map((l) => l.post_id), posts }));
+
+const editEntry = staffOnly((io, req) =>
+  io
+    .as(req.v, (tx) => io.store.entryById(tx, idOf(req)).then((entry) => (entry ? loadForEditing(io, tx, entry) : undefined)))
+    .then((found) => {
+      if (!found) return notFound("entry");
+      const { entry, linked, posts } = found;
+      return { title: "Edit entry", body: entryForm({ entry, values: { ...entry, posts: linked }, candidates: candidates(posts, linked) }), section: "changelog" };
+    }),
+);
+
+const updateEntry = staffOnly((io, req) =>
+  io
+    .system((tx) => io.store.entryById(tx, idOf(req)))
+    .then((entry) => {
+      if (!entry) return notFound("entry");
+      return submitted(req).then((values) => {
+        if (!values.title) return untitled(io, req, "Edit entry", values, entry);
+        return saveEntry(io, req.v, entry, values, values.publish).then((done) => redirect(`/changelog/${done.entry.slug}?ok=${done.published ? "published" : "saved"}`));
+      });
+    }),
+);
+
+const removeEntry = staffOnly((io, req) => io.system((tx) => io.store.deleteEntry(tx, idOf(req))).then(() => redirect("/changelog?ok=deleted")));
+
+const loadEntry = (io: Io, tx: Tx, v: Viewer, slug: string) =>
+  io.store.entryBySlug(tx, slug).then((found) => {
+    const entry = entryFor(v, found);
+    if (!entry) return undefined;
+    return io.store
+      .entryPostIds(tx, [entry.id])
+      .then((links) => series(() => io.store.settings(tx), () => io.store.postsByIds(tx, links.map((l) => l.post_id))))
+      .then(([s, posts]) => ({ s, entry, posts: posts.filter((p) => !p.hidden) }));
   });
 
-  app.get("/changelog/new", async (c) => {
-    const staff = canModerate(viewer(c));
-    if (!staff) return forbidden(c);
-    const posts = await as(c, store.allPosts);
-    const pre = posInt(c.req.query("post"));
-    return render(c, "New entry", entryForm({ values: { title: "", body: "", label: "new", posts: pre ? [pre] : [] }, candidates: candidates(posts, pre ? [pre] : []) }), { section: "changelog" });
-  });
-
-  app.post("/entries", async (c) => {
-    const v = viewer(c);
-    const staff = canModerate(v);
-    if (!staff) return forbidden(c);
-    const values = await submitted(c);
-    if (!values.title) return render(c, "New entry", entryForm({ values, candidates: candidates(await as(c, store.allPosts), values.posts), error: "Give it a title." }), { status: 400 });
-    const entry = await createEntry(v, values, values.publish);
-    return c.redirect(values.publish ? `/changelog/${entry.slug}?ok=published` : "/changelog?ok=saved");
-  });
-
-  app.get("/changelog/:id/edit", async (c) => {
-    const staff = canModerate(viewer(c));
-    if (!staff) return forbidden(c);
-    const found = await as(c, async (tx) => {
-      const entry = await store.entryById(tx, idParam(c));
-      return entry ? { entry, linked: (await store.entryPostIds(tx, [entry.id])).map((l) => l.post_id), posts: await store.allPosts(tx) } : undefined;
+const readEntry: PageHandler = (io, req) =>
+  io
+    .as(req.v, (tx) => loadEntry(io, tx, req.v, req.param("slug") ?? ""))
+    .then((found) => {
+      if (!found) return notFound("entry");
+      return { title: found.entry.title, body: entryPage(found.s, req.v, found.entry, found.posts, flash(req)), section: "changelog" };
     });
-    if (!found) return notFound(c, "entry");
-    const { entry, linked, posts } = found;
-    return render(c, "Edit entry", entryForm({ entry, values: { ...entry, posts: linked }, candidates: candidates(posts, linked) }), { section: "changelog" });
-  });
 
-  app.post("/entries/:id/edit", async (c) => {
-    const v = viewer(c);
-    const staff = canModerate(v);
-    if (!staff) return forbidden(c);
-    const entry = await asSystem((tx) => store.entryById(tx, idParam(c)));
-    if (!entry) return notFound(c, "entry");
-    const values = await submitted(c);
-    if (!values.title) return render(c, "Edit entry", entryForm({ entry, values, candidates: candidates(await as(c, store.allPosts), values.posts), error: "Give it a title." }), { status: 400 });
-    const { entry: saved, published: publishing } = await saveEntry(v, entry, values, values.publish);
-    return c.redirect(`/changelog/${saved.slug}?ok=${publishing ? "published" : "saved"}`);
-  });
-
-  app.post("/entries/:id/delete", async (c) => {
-    const staff = canModerate(viewer(c));
-    if (!staff) return forbidden(c);
-    await asSystem((tx) => store.deleteEntry(tx, idParam(c)));
-    return c.redirect("/changelog?ok=deleted");
-  });
-
-  app.get("/changelog/:slug", async (c) => {
-    const v = viewer(c);
-    const found = await as(c, async (tx) => {
-      const entry = entryFor(v, await store.entryBySlug(tx, c.req.param("slug")));
-      if (!entry) return undefined;
-      const ids = (await store.entryPostIds(tx, [entry.id])).map((l) => l.post_id);
-      return { s: await store.settings(tx), entry, posts: (await store.postsByIds(tx, ids)).filter((p) => !p.hidden) };
-    });
-    if (!found) return notFound(c, "entry");
-    return render(c, found.entry.title, entryPage(found.s, v, found.entry, found.posts, flash(c)), { section: "changelog" });
-  });
+export const changelogRoutes = (app: Hono, on: On) => {
+  app.get("/changelog", on.page(changelog));
+  app.get("/changelog/new", on.page(newEntry));
+  app.post("/entries", on.page(addEntry));
+  app.get("/changelog/:id/edit", on.page(editEntry));
+  app.post("/entries/:id/edit", on.page(updateEntry));
+  app.post("/entries/:id/delete", on.page(removeEntry));
+  app.get("/changelog/:slug", on.page(readEntry));
 };

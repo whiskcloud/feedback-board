@@ -63,3 +63,5 @@ export const needsSignIn = (method: string, path: string) => !(method === "GET" 
 export const wantsJson = (accept: string | undefined) => accept?.includes("json") ?? false;
 
 export const isApiPath = (path: string) => path.startsWith("/api/");
+
+export const pendingMigrations = (files: readonly string[], done: ReadonlySet<string>) => files.filter((f) => f.endsWith(".sql") && !done.has(f)).toSorted();

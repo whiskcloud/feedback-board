@@ -7,8 +7,8 @@ import { api } from "./api.js";
 import { sql } from "./db.js";
 import { demoRoutes } from "./demo.js";
 import { functions } from "./functions.js";
-import { fontName, isApiPath, needsSignIn, wantsJson } from "./input.js";
-import { signedIn } from "./model.js";
+import { fontName } from "./input.js";
+import { crashed, missing, refOf, signInGate, stopGraceMs } from "./requestRules.js";
 import { boardRoutes } from "./routes/board.js";
 import { changelogRoutes } from "./routes/changelog.js";
 import { ideaRoutes } from "./routes/ideas.js";
@@ -16,8 +16,9 @@ import { manageRoutes } from "./routes/manage.js";
 import { crashPage } from "./views/crash.js";
 import { js } from "./views/scripts.js";
 import { css } from "./views/styles.js";
-import { notFound, signIn, viewer } from "./web.js";
-import { env, identity, inngest, log } from "./whisk.js";
+import { on, send } from "./web.js";
+import { env, inngest, log } from "./whisk.js";
+import { identity } from "./whiskRules.js";
 
 const app = new Hono();
 
@@ -53,31 +54,19 @@ app.route("/api/v1", api);
 
 demoRoutes(app);
 
-app.use("*", async (c, next) => {
-  const guarded = needsSignIn(c.req.method, c.req.path);
-  if (!guarded) return next();
-  const member = signedIn(viewer(c));
-  if (member) return next();
-  const json = wantsJson(c.req.header("accept"));
-  return json ? c.json({ error: { code: "SIGN_IN", message: "Sign in first.", fix: "Sign in, then try again." } }, 401) : signIn(c, "/");
-});
+app.use("*", on.guard(signInGate));
 
-boardRoutes(app);
-ideaRoutes(app);
-changelogRoutes(app);
-manageRoutes(app);
+boardRoutes(app, on);
+ideaRoutes(app, on);
+changelogRoutes(app, on);
+manageRoutes(app, on);
 
-app.notFound((c) => {
-  const api = isApiPath(c.req.path);
-  return api ? c.json({ error: { code: "NOT_FOUND", message: "There is no such API endpoint.", fix: "GET /api/v1 lists the endpoints." } }, 404) : notFound(c);
-});
+app.notFound((c) => send(c, missing(c.req.path)));
 
 app.onError((err, c) => {
-  const ref = identity((n) => c.req.header(n)).requestId.replace(/[^A-Za-z0-9_-]/g, "") || "none";
+  const ref = refOf(identity((n) => c.req.header(n)).requestId);
   log.error({ request_id: ref, err: err.message, stack: err.stack }, "unhandled error");
-  const api = isApiPath(c.req.path);
-  if (api) return c.json({ error: { code: "INTERNAL", message: "Something went wrong.", fix: `Try again. If it keeps happening, quote ${ref}.` } }, 500);
-  return c.html(crashPage(ref), 500);
+  return send(c, crashed(c.req.path, ref));
 });
 
 const server = nodeServe({ fetch: app.fetch, port: Number(env("PORT", "8080")), hostname: "0.0.0.0" }, (info) => log.info({ port: info.port }, "listening"));
@@ -88,7 +77,7 @@ const shutdown = () => {
     await sql.end({ timeout: 5 });
     process.exit(0);
   });
-  setTimeout(() => process.exit(1), (Number(process.env.WHISK_STOP_GRACE ?? 28) - 2) * 1000).unref();
+  setTimeout(() => process.exit(1), stopGraceMs(process.env.WHISK_STOP_GRACE)).unref();
 };
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);

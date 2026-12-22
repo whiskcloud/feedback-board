@@ -84,6 +84,8 @@ export const signedViewer = (id: Caller): Viewer | undefined => {
   };
 };
 
+export const ONE_DAY_SECONDS = 86_400;
+
 export const guestViewer = (id: string): Viewer | undefined =>
   /^[a-f0-9]{16}$/.test(id) ? { kind: "team", userId: `demo-guest-${id}`, email: "guest@example.com", name: "Guest", admin: true } : undefined;
 
@@ -110,10 +112,6 @@ export const replyTo = (v: Viewer, post: Pick<Post, "author_id">, note: boolean)
   const to: "followers" | "author" | "nobody" = internal ? "nobody" : team ? "followers" : post.author_id !== v.userId ? "author" : "nobody";
   return { team, internal, to };
 };
-
-export const unchanged = (post: Pick<Post, "status">, status: Status, note: string) => status === post.status && !note;
-
-export const statusOf = (v: unknown): Status | undefined => (isStatus(v) ? v : undefined);
 
 export const SORTS = ["trending", "top", "new"] as const;
 export type Sort = (typeof SORTS)[number];

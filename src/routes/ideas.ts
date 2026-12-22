@@ -1,225 +1,238 @@
-//purity:shell
-import type { Context, Hono } from "hono";
+import type { Hono } from "hono";
 import { addComment, changeStatus, merge, postIdea, remember, voteFor } from "../actions.js";
-import { asSystem } from "../db.js";
-import { demo } from "../demo.js";
+import { flash, forbidden, notFound, redirect, signIn, type Answer, type On, type PageHandler, type PageRequest } from "../answers.js";
+import type { Tx } from "../db.js";
 import { postPath } from "../emails.js";
-import { back, emailAddress, ideaValues, knownCategory, mergeTarget, text, titleError, wantsJson } from "../input.js";
-import { canComment, canDeleteComment, canEditPost, canModerate, canPost, canSeeComment, canSeePost, canVote, seenBy, statusOf, unchanged } from "../model.js";
-import * as store from "../store.js";
+import { back, emailAddress, ideaValues, knownCategory, mergeTarget, posInt, text, titleError, wantsJson } from "../input.js";
+import { canComment, canDeleteComment, canEditPost, canModerate, canPost, canSeeComment, canSeePost, canVote, isStatus, seenBy, type Category, type Comment, type Entry, type Post, type Viewer } from "../model.js";
+import { series, type Io } from "../ports.js";
+import type { Voter } from "../store.js";
 import { ideaForm, ideaPage } from "../views/idea.js";
-import { as, flash, forbidden, form, idParam, notFound, render, signIn, viewer } from "../web.js";
 
-const showIdea = async (c: Context, error?: string) => {
-  const v = viewer(c);
-  const id = idParam(c);
+const idOf = (req: PageRequest) => posInt(req.param("id"));
+
+type Loaded = {
+  readonly post: Post;
+  readonly cats: readonly Category[];
+  readonly comments: readonly Comment[];
+  readonly voted: boolean;
+  readonly voters: readonly Voter[];
+  readonly shippedIn: readonly Entry[];
+  readonly others: readonly Post[];
+};
+
+const loadIdea = (io: Io, tx: Tx, v: Viewer, post: Post) => {
   const staff = canModerate(v);
-  const loaded = await as(c, async (tx) => {
-    const post = id ? await store.post(tx, id) : undefined;
-    if (!post) return undefined;
-    return {
-      post,
-      s: await store.settings(tx),
-      cats: await store.categories(tx),
-      comments: await store.comments(tx, post.id),
-      voted: v.userId ? (await store.votedIds(tx, v.userId)).has(post.id) : false,
-      voters: staff ? await store.voters(tx, post.id) : [],
-      shippedIn: await store.entriesForPost(tx, post.id),
-      others: staff ? (await store.allPosts(tx)).filter((p) => p.id !== post.id) : [],
-    };
+  return series(
+    () => io.store.settings(tx),
+    () => io.store.categories(tx),
+    () => io.store.comments(tx, post.id),
+    () => (v.userId ? io.store.votedIds(tx, v.userId).then((ids) => ids.has(post.id)) : Promise.resolve(false)),
+    () => (staff ? io.store.voters(tx, post.id) : Promise.resolve([])),
+    () => io.store.entriesForPost(tx, post.id),
+    () => (staff ? io.store.allPosts(tx).then((all) => all.filter((p) => p.id !== post.id)) : Promise.resolve([])),
+  ).then(([s, cats, comments, voted, voters, shippedIn, others]) => ({ post, s, cats, comments, voted, voters, shippedIn, others }));
+};
+
+export const ideaGate = (v: Viewer, loaded: Pick<Loaded, "post"> | undefined): Answer | undefined => {
+  if (!loaded) return notFound("idea");
+  if (loaded.post.merged_into) return redirect(`/p/${loaded.post.merged_into}`);
+  return canSeePost(v, loaded.post) ? undefined : notFound("idea");
+};
+
+const showIdea = (io: Io, req: PageRequest, error?: string): Promise<Answer> => {
+  const { v } = req;
+  const id = idOf(req);
+  return io
+    .as(v, (tx) => (id ? io.store.post(tx, id) : Promise.resolve(undefined)).then((post) => (post ? loadIdea(io, tx, v, post) : undefined)))
+    .then((loaded) => {
+      const gate = ideaGate(v, loaded);
+      if (gate) return gate;
+      const seen = loaded!;
+      const body = ideaPage({
+        ...seen,
+        v,
+        cat: seen.cats.find((x) => x.id === seen.post.category_id),
+        comments: seen.comments.filter((x) => canSeeComment(v, x)),
+        now: io.now(),
+        demo: io.demo,
+        flash: flash(req),
+        error,
+      });
+      return { title: seen.post.title, body, section: "ideas", status: error ? 400 : 200 };
+    });
+};
+
+const newIdea: PageHandler = (io, req) => {
+  const { v } = req;
+  if (!canPost(v)) return signIn(req.url.slice(req.url.indexOf("/new")));
+  return io.as(v, io.store.categories).then((cats) => {
+    const values = { title: req.query("title") ?? "", body: "", category_id: knownCategory(req.query("category"), cats) };
+    return { title: "Post an idea", body: ideaForm({ v, cats, values }), section: "ideas" };
   });
-  if (!loaded) return notFound(c, "idea");
-  if (loaded.post.merged_into) return c.redirect(`/p/${loaded.post.merged_into}`);
-  const visible = canSeePost(v, loaded.post);
-  if (!visible) return notFound(c, "idea");
-  return render(
-    c,
-    loaded.post.title,
-    ideaPage({
-      ...loaded,
-      v,
-      cat: loaded.cats.find((x) => x.id === loaded.post.category_id),
-      comments: loaded.comments.filter((x) => canSeeComment(v, x)),
-      now: new Date(),
-      demo,
-      flash: flash(c),
-      error,
+};
+
+const createIdea: PageHandler = (io, req) => {
+  const { v } = req;
+  if (!canPost(v)) return signIn("/new");
+  return io.as(v, io.store.categories).then((cats) =>
+    req.form().then((f) => {
+      const values = ideaValues(f, cats);
+      const error = titleError(values);
+      if (error) return { title: "Post an idea", body: ideaForm({ v, cats, values, error }), status: 400 };
+      return postIdea(io, v, values).then(({ id, hidden }) => redirect(`/p/${id}?ok=${hidden ? "waiting" : "posted"}`));
     }),
-    { section: "ideas", status: error ? 400 : 200 },
   );
 };
 
-const staffPost = async (c: Context) => {
-  const v = viewer(c);
-  const staff = canModerate(v);
-  if (!staff) return { fail: forbidden(c) };
-  const post = await asSystem((tx) => store.post(tx, idParam(c)));
-  return post ? { v, post } : { fail: notFound(c, "idea") };
+export const editGate = (v: Viewer, post: Post | undefined): { readonly post: Post } | { readonly stop: Answer } => {
+  const seen = seenBy(v, post);
+  if (!seen) return { stop: notFound("idea") };
+  return canEditPost(v, seen) ? { post: seen } : { stop: forbidden() };
 };
 
-export const ideaRoutes = (app: Hono) => {
-  app.get("/p/:id", (c) => showIdea(c));
-  app.get("/p/:id/:slug", (c) => c.redirect(`/p/${idParam(c)}`, 301));
-
-  app.get("/new", async (c) => {
-    const v = viewer(c);
-    const member = canPost(v);
-    if (!member) return signIn(c, c.req.url.slice(c.req.url.indexOf("/new")));
-    const cats = await as(c, store.categories);
-    const category_id = knownCategory(c.req.query("category"), cats);
-    return render(c, "Post an idea", ideaForm({ v, cats, values: { title: c.req.query("title") ?? "", body: "", category_id } }), { section: "ideas" });
-  });
-
-  app.post("/posts", async (c) => {
-    const v = viewer(c);
-    const member = canPost(v);
-    if (!member) return signIn(c, "/new");
-    const cats = await as(c, store.categories);
-    const values = ideaValues(await form(c), cats);
-    const error = titleError(values);
-    if (error) return render(c, "Post an idea", ideaForm({ v, cats, values, error }), { status: 400 });
-    const { id, hidden } = await postIdea(v, values);
-    return c.redirect(`/p/${id}?ok=${hidden ? "waiting" : "posted"}`);
-  });
-
-  app.get("/p/:id/edit", async (c) => {
-    const v = viewer(c);
-    const [post, cats] = await as(c, async (tx) => [await store.post(tx, idParam(c)), await store.categories(tx)] as const);
-    const seen = seenBy(v, post);
-    if (!seen) return notFound(c, "idea");
-    const editable = canEditPost(v, seen);
-    if (!editable) return forbidden(c);
-    return render(c, "Edit idea", ideaForm({ v, cats, values: seen, editing: seen }), { section: "ideas" });
-  });
-
-  app.post("/posts/:id/edit", async (c) => {
-    const v = viewer(c);
-    const [post, cats] = await as(c, async (tx) => [await store.post(tx, idParam(c)), await store.categories(tx)] as const);
-    const seen = seenBy(v, post);
-    if (!seen) return notFound(c, "idea");
-    const editable = canEditPost(v, seen);
-    if (!editable) return forbidden(c);
-    const values = ideaValues(await form(c), cats);
-    const error = titleError(values);
-    if (error) return render(c, "Edit idea", ideaForm({ v, cats, values, editing: seen, error }), { status: 400 });
-    await asSystem((tx) => store.updatePost(tx, seen.id, values));
-    return c.redirect(`/p/${seen.id}?ok=saved`);
-  });
-
-  app.post("/posts/:id/vote", async (c) => {
-    const v = viewer(c);
-    const member = canVote(v);
-    if (!member) return signIn(c, `/p/${idParam(c)}`);
-    const f = await form(c);
-    await remember(v);
-    const result = await asSystem(async (tx) => {
-      const post = seenBy(v, await store.post(tx, idParam(c)));
-      if (!post || post.merged_into) return undefined;
-      const had = (await store.votedIds(tx, v.userId)).has(post.id);
-      await (had ? store.removeVote(tx, post.id, v.userId) : store.addVote(tx, post.id, v.userId));
-      await store.recountVotes(tx, post.id);
-      return { voted: !had, votes: (await store.post(tx, post.id))!.vote_count };
+const forEditing = (io: Io, req: PageRequest, next: (post: Post, cats: readonly Category[]) => Answer | Promise<Answer>) =>
+  io
+    .as(req.v, (tx) => series(() => io.store.post(tx, idOf(req)), () => io.store.categories(tx)))
+    .then(([post, cats]) => {
+      const gate = editGate(req.v, post);
+      return "stop" in gate ? gate.stop : next(gate.post, cats);
     });
-    const json = wantsJson(c.req.header("accept"));
-    if (!result) return json ? c.json({ error: { code: "NOT_FOUND", message: "No such idea." } }, 404) : notFound(c, "idea");
-    return json ? c.json(result) : c.redirect(back(f.back, `/p/${idParam(c)}`));
-  });
 
-  app.post("/posts/:id/comments", async (c) => {
-    const v = viewer(c);
-    const member = canComment(v);
-    if (!member) return signIn(c, `/p/${idParam(c)}`);
-    const f = await form(c);
-    const body = text(f.body, 5000);
-    const note = f.note === "1" && canModerate(v);
-    const post = seenBy(v, await asSystem((tx) => store.post(tx, idParam(c))));
-    if (!post) return notFound(c, "idea");
-    if (!body) return c.redirect(`/p/${post.id}#comments`);
-    await addComment(v, post, body, note);
-    return c.redirect(`/p/${post.id}#comments`);
-  });
+const editForm: PageHandler = (io, req) =>
+  forEditing(io, req, (post, cats) => ({ title: "Edit idea", body: ideaForm({ v: req.v, cats, values: post, editing: post }), section: "ideas" }));
 
-  app.post("/comments/:id/delete", async (c) => {
-    const v = viewer(c);
-    const comment = await asSystem((tx) => store.comment(tx, idParam(c)));
-    if (!comment) return notFound(c, "comment");
-    const allowed = canDeleteComment(v, comment);
-    if (!allowed) return forbidden(c);
-    await asSystem(async (tx) => {
-      await store.deleteComment(tx, comment.id);
-      await store.recountComments(tx, comment.post_id);
+const saveIdea: PageHandler = (io, req) =>
+  forEditing(io, req, (post, cats) =>
+    req.form().then((f) => {
+      const values = ideaValues(f, cats);
+      const error = titleError(values);
+      if (error) return { title: "Edit idea", body: ideaForm({ v: req.v, cats, values, editing: post, error }), status: 400 };
+      return io.system((tx) => io.store.updatePost(tx, post.id, values)).then(() => redirect(`/p/${post.id}?ok=saved`));
+    }),
+  );
+
+const toggleVote = (io: Io, tx: Tx, v: Viewer, id: number) =>
+  io.store.post(tx, id).then((found) => {
+    const post = seenBy(v, found);
+    if (!post || post.merged_into) return undefined;
+    return io.store.votedIds(tx, v.userId).then((votes) => {
+      const had = votes.has(post.id);
+      return series(
+        () => (had ? io.store.removeVote(tx, post.id, v.userId) : io.store.addVote(tx, post.id, v.userId)),
+        () => io.store.recountVotes(tx, post.id),
+        () => io.store.post(tx, post.id),
+      ).then(([, , after]) => ({ voted: !had, votes: after!.vote_count }));
     });
-    return c.redirect(`/p/${comment.post_id}#comments`);
   });
 
-  app.post("/comments/:id/hide", async (c) => {
-    const v = viewer(c);
-    const staff = canModerate(v);
-    if (!staff) return forbidden(c);
-    const hidden = (await form(c)).hidden === "1";
-    const comment = await asSystem((tx) => store.comment(tx, idParam(c)));
-    if (!comment) return notFound(c, "comment");
-    await asSystem(async (tx) => {
-      await store.setCommentHidden(tx, comment.id, hidden);
-      await store.recountComments(tx, comment.post_id);
-    });
-    return c.redirect(`/p/${comment.post_id}#c${comment.id}`);
+export const voteAnswer = (result: { voted: boolean; votes: number } | undefined, accept: string | undefined, to: string): Answer => {
+  const json = wantsJson(accept);
+  if (!result) return json ? { json: { error: { code: "NOT_FOUND", message: "No such idea." } }, status: 404 } : notFound("idea");
+  return json ? { json: result } : redirect(to);
+};
+
+const vote: PageHandler = (io, req) => {
+  const { v } = req;
+  if (!canVote(v)) return signIn(`/p/${idOf(req)}`);
+  return req.form().then((f) =>
+    remember(io, v)
+      .then(() => io.system((tx) => toggleVote(io, tx, v, idOf(req))))
+      .then((result) => voteAnswer(result, req.accept, back(f.back, `/p/${idOf(req)}`))),
+  );
+};
+
+const comment: PageHandler = (io, req) => {
+  const { v } = req;
+  if (!canComment(v)) return signIn(`/p/${idOf(req)}`);
+  return req.form().then((f) =>
+    io
+      .system((tx) => io.store.post(tx, idOf(req)))
+      .then((found) => {
+        const post = seenBy(v, found);
+        if (!post) return notFound("idea");
+        const body = text(f.body, 5000);
+        const after = redirect(`/p/${post.id}#comments`);
+        if (!body) return after;
+        return addComment(io, v, post, body, f.note === "1" && canModerate(v)).then(() => after);
+      }),
+  );
+};
+
+const withComment = (io: Io, req: PageRequest, next: (c: Comment) => Answer | Promise<Answer>) =>
+  io.system((tx) => io.store.comment(tx, idOf(req))).then((c) => (c ? next(c) : notFound("comment")));
+
+const deleteComment: PageHandler = (io, req) =>
+  withComment(io, req, (c) => {
+    if (!canDeleteComment(req.v, c)) return forbidden();
+    return io.system((tx) => series(() => io.store.deleteComment(tx, c.id), () => io.store.recountComments(tx, c.post_id))).then(() => redirect(`/p/${c.post_id}#comments`));
   });
 
-  app.post("/posts/:id/status", async (c) => {
-    const r = await staffPost(c);
-    if (r.fail) return r.fail;
-    const f = await form(c);
-    const status = statusOf(f.status);
-    if (!status) return showIdea(c, "Choose a status.");
-    const note = text(f.note, 2000);
-    const same = unchanged(r.post, status, note);
-    if (same) return c.redirect(`/p/${r.post.id}`);
-    await changeStatus(r.v, r.post, status, note, f.notify === "1");
-    return c.redirect(`/p/${r.post.id}?ok=saved`);
-  });
+const hideComment: PageHandler = (io, req) => {
+  if (!canModerate(req.v)) return forbidden();
+  return req.form().then((f) =>
+    withComment(io, req, (c) =>
+      io
+        .system((tx) => series(() => io.store.setCommentHidden(tx, c.id, f.hidden === "1"), () => io.store.recountComments(tx, c.post_id)))
+        .then(() => redirect(`/p/${c.post_id}#c${c.id}`)),
+    ),
+  );
+};
 
-  app.post("/posts/:id/pin", async (c) => {
-    const r = await staffPost(c);
-    if (r.fail) return r.fail;
-    const on = (await form(c)).on === "1";
-    await asSystem((tx) => store.setPinned(tx, r.post.id, on));
-    return c.redirect(`/p/${r.post.id}`);
-  });
+type Fields = Awaited<ReturnType<PageRequest["form"]>>;
 
-  app.post("/posts/:id/hide", async (c) => {
-    const r = await staffPost(c);
-    if (r.fail) return r.fail;
-    const f = await form(c);
-    await asSystem((tx) => store.setHidden(tx, r.post.id, f.on === "1"));
-    return c.redirect(back(f.back, `/p/${r.post.id}?ok=saved`));
-  });
+const staffAction =
+  (next: (io: Io, req: PageRequest, post: Post, f: Fields) => Answer | Promise<Answer>): PageHandler =>
+  (io, req) => {
+    if (!canModerate(req.v)) return forbidden();
+    return io
+      .system((tx) => io.store.post(tx, idOf(req)))
+      .then((post) => (post ? req.form().then((f) => next(io, req, post, f)) : notFound("idea")));
+  };
 
-  app.post("/posts/:id/delete", async (c) => {
-    const r = await staffPost(c);
-    if (r.fail) return r.fail;
-    const f = await form(c);
-    await asSystem((tx) => store.deletePost(tx, r.post.id));
-    return c.redirect(back(f.back, "/?ok=deleted"));
-  });
+const setStatus = staffAction((io, req, post, f) => {
+  const status = f.status;
+  if (!isStatus(status)) return showIdea(io, req, "Choose a status.");
+  const note = text(f.note, 2000);
+  if (status === post.status && !note) return redirect(`/p/${post.id}`);
+  return changeStatus(io, req.v, post, status, note, f.notify === "1").then(() => redirect(`/p/${post.id}?ok=saved`));
+});
 
-  app.post("/posts/:id/vote-for", async (c) => {
-    const r = await staffPost(c);
-    if (r.fail) return r.fail;
-    const f = await form(c);
-    const address = emailAddress(f.email);
-    if (!address) return showIdea(c, "That email doesn't look right.");
-    await voteFor(r.v, r.post, address, text(f.name, 120));
-    return c.redirect(`/p/${r.post.id}?ok=voted`);
-  });
+const pin = staffAction((io, _req, post, f) => io.system((tx) => io.store.setPinned(tx, post.id, f.on === "1")).then(() => redirect(`/p/${post.id}`)));
 
-  app.post("/posts/:id/merge", async (c) => {
-    const r = await staffPost(c);
-    if (r.fail) return r.fail;
-    const intoId = mergeTarget((await form(c)).into, r.post.id);
-    const into = intoId ? await asSystem((tx) => store.post(tx, intoId)) : undefined;
-    if (!into || into.merged_into) return showIdea(c, "Choose the idea to merge into.");
-    await merge(r.v, r.post, into);
-    return c.redirect(`${postPath(into)}?ok=merged`);
+const hide = staffAction((io, _req, post, f) => io.system((tx) => io.store.setHidden(tx, post.id, f.on === "1")).then(() => redirect(back(f.back, `/p/${post.id}?ok=saved`))));
+
+const remove = staffAction((io, _req, post, f) => io.system((tx) => io.store.deletePost(tx, post.id)).then(() => redirect(back(f.back, "/?ok=deleted"))));
+
+const voteOnBehalf = staffAction((io, req, post, f) => {
+  const address = emailAddress(f.email);
+  if (!address) return showIdea(io, req, "That email doesn't look right.");
+  return voteFor(io, req.v, post, address, text(f.name, 120)).then(() => redirect(`/p/${post.id}?ok=voted`));
+});
+
+const mergeInto = staffAction((io, req, post, f) => {
+  const intoId = mergeTarget(f.into, post.id);
+  return (intoId ? io.system((tx) => io.store.post(tx, intoId)) : Promise.resolve(undefined)).then((into) => {
+    if (!into || into.merged_into) return showIdea(io, req, "Choose the idea to merge into.");
+    return merge(io, req.v, post, into).then(() => redirect(`${postPath(into)}?ok=merged`));
   });
+});
+
+export const ideaRoutes = (app: Hono, on: On) => {
+  app.get("/p/:id", on.page((io, req) => showIdea(io, req)));
+  app.get("/p/:id/:slug", on.page((_io, req) => ({ to: `/p/${idOf(req)}`, status: 301 })));
+  app.get("/new", on.page(newIdea));
+  app.post("/posts", on.page(createIdea));
+  app.get("/p/:id/edit", on.page(editForm));
+  app.post("/posts/:id/edit", on.page(saveIdea));
+  app.post("/posts/:id/vote", on.page(vote));
+  app.post("/posts/:id/comments", on.page(comment));
+  app.post("/comments/:id/delete", on.page(deleteComment));
+  app.post("/comments/:id/hide", on.page(hideComment));
+  app.post("/posts/:id/status", on.page(setStatus));
+  app.post("/posts/:id/pin", on.page(pin));
+  app.post("/posts/:id/hide", on.page(hide));
+  app.post("/posts/:id/delete", on.page(remove));
+  app.post("/posts/:id/vote-for", on.page(voteOnBehalf));
+  app.post("/posts/:id/merge", on.page(mergeInto));
 };

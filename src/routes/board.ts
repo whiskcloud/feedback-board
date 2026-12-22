@@ -1,74 +1,88 @@
-//purity:shell
-import type { Context, Hono } from "hono";
-import { asSystem } from "../db.js";
-import { demo } from "../demo.js";
-import { boardQuery, categoryCounts, filterPosts, isTeam, roadmap, signedIn, similarPosts, sortPosts, statusCounts, statusLabel, canSeePost, type Category } from "../model.js";
-import * as store from "../store.js";
+import type { Hono } from "hono";
+import { flash, notFound, redirect, signIn, type Answer, type On, type PageHandler, type PageRequest } from "../answers.js";
+import { boardQuery, categoryCounts, filterPosts, isTeam, roadmap, signedIn, similarPosts, sortPosts, statusCounts, statusLabel, canSeePost, type Category, type Entry, type Post, type Viewer } from "../model.js";
+import { series, type Io } from "../ports.js";
 import { boardPage, mePage, roadmapPage } from "../views/board.js";
-import { as, flash, notFound, render, signIn, viewer } from "../web.js";
 
-const boardFor = async (c: Context, current?: Category) => {
-  const v = viewer(c);
-  const member = signedIn(v);
-  const { sort, status, q } = boardQuery({ sort: c.req.query("sort"), status: c.req.query("status"), q: c.req.query("q") });
-  const [s, cats, all, voted, latest] = await as(c, async (tx) => [
-    await store.settings(tx),
-    await store.categories(tx),
-    await store.allPosts(tx),
-    member ? await store.votedIds(tx, v.userId) : new Set<number>(),
-    (await store.entries(tx, false)).slice(0, 3),
-  ] as const);
-  const visible = all.filter((p) => canSeePost(v, p));
-  const now = new Date();
-  const posts = sortPosts(filterPosts(visible, { category: current?.id, status, q }), sort, now);
-  const catCounts = categoryCounts(cats, visible);
-  return render(
-    c,
-    current?.name ?? s.board_name,
-    boardPage({ s, v, posts, voted, cats, catCounts, current, sort, status, q, counts: statusCounts(visible), latest, now, here: c.req.path, demo, flash: flash(c) }),
-    { section: "ideas" },
-  );
+const visibleTo = (v: Viewer, posts: readonly Post[]) => posts.filter((p) => canSeePost(v, p));
+
+const boardFor = (io: Io, req: PageRequest, current?: Category): Promise<Answer> => {
+  const { v } = req;
+  const { sort, status, q } = boardQuery({ sort: req.query("sort"), status: req.query("status"), q: req.query("q") });
+  return io
+    .as(v, (tx) =>
+      series(
+        () => io.store.settings(tx),
+        () => io.store.categories(tx),
+        () => io.store.allPosts(tx),
+        () => (signedIn(v) ? io.store.votedIds(tx, v.userId) : Promise.resolve(new Set<number>())),
+        (): Promise<Entry[]> => io.store.entries(tx, false).then((all) => all.slice(0, 3)),
+      ),
+    )
+    .then(([s, cats, all, voted, latest]) => {
+      const visible = visibleTo(v, all);
+      const now = io.now();
+      const posts = sortPosts(filterPosts(visible, { category: current?.id, status, q }), sort, now);
+      const catCounts = categoryCounts(cats, visible);
+      const view = { s, v, posts, voted, cats, catCounts, current, sort, status, q, counts: statusCounts(visible), latest, now, here: req.path, demo: io.demo, flash: flash(req) };
+      return { title: current?.name ?? s.board_name, body: boardPage(view), section: "ideas" };
+    });
 };
 
-export const boardRoutes = (app: Hono) => {
-  app.get("/", (c) => boardFor(c));
-
-  app.get("/b/:slug", async (c) => {
-    const cat = (await as(c, store.categories)).find((x) => x.slug === c.req.param("slug"));
-    return cat ? boardFor(c, cat) : notFound(c, "category");
+const category: PageHandler = (io, req) =>
+  io.as(req.v, io.store.categories).then((cats) => {
+    const cat = cats.find((x) => x.slug === req.param("slug"));
+    return cat ? boardFor(io, req, cat) : notFound("category");
   });
 
-  app.get("/roadmap", async (c) => {
-    const v = viewer(c);
-    const [s, cats, posts] = await as(c, async (tx) => [await store.settings(tx), await store.categories(tx), await store.allPosts(tx)] as const);
-    return render(c, "Roadmap", roadmapPage(s, roadmap(posts.filter((p) => canSeePost(v, p)), new Date()), new Map(cats.map((x) => [x.id, x]))), { section: "roadmap" });
-  });
+const roadmapView: PageHandler = (io, req) =>
+  io
+    .as(req.v, (tx) => series(() => io.store.settings(tx), () => io.store.categories(tx), () => io.store.allPosts(tx)))
+    .then(([s, cats, posts]) => ({
+      title: "Roadmap",
+      body: roadmapPage(s, roadmap(visibleTo(req.v, posts), io.now()), new Map(cats.map((x) => [x.id, x]))),
+      section: "roadmap",
+    }));
 
-  app.get("/similar", async (c) => {
-    const v = viewer(c);
-    const posts = (await as(c, store.allPosts)).filter((p) => canSeePost(v, p));
-    return c.json(similarPosts(c.req.query("q") ?? "", posts).map((p) => ({ id: p.id, title: p.title, votes: p.vote_count, status: p.status, status_label: statusLabel[p.status] })));
-  });
+const similar: PageHandler = (io, req) =>
+  io.as(req.v, io.store.allPosts).then((all) => ({
+    json: similarPosts(req.query("q") ?? "", visibleTo(req.v, all)).map((p) => ({ id: p.id, title: p.title, votes: p.vote_count, status: p.status, status_label: statusLabel[p.status] })),
+  }));
 
-  app.get("/me", async (c) => {
-    const v = viewer(c);
-    const member = signedIn(v);
-    if (!member) return signIn(c);
-    const [cats, mine, all, votedIds, me] = await as(c, async (tx) => [
-      await store.categories(tx),
-      await store.postsByAuthor(tx, v.userId),
-      await store.allPosts(tx),
-      await store.votedIds(tx, v.userId),
-      await store.person(tx, v.userId),
-    ] as const);
-    const voted = all.filter((p) => votedIds.has(p.id) && p.author_id !== v.userId && (canSeePost(v, p) || isTeam(v)));
-    return render(c, "Your ideas", mePage(v, mine, voted, me?.email_updates ?? true, new Map(cats.map((x) => [x.id, x])), votedIds, new Date(), demo, flash(c)), { section: "me" });
-  });
+export const votedByMe = (v: Viewer, all: readonly Post[], votedIds: ReadonlySet<number>) =>
+  all.filter((p) => votedIds.has(p.id) && p.author_id !== v.userId && (canSeePost(v, p) || isTeam(v)));
 
-  app.post("/me", async (c) => {
-    const v = viewer(c);
-    const on = (await c.req.parseBody()).email_updates === "1";
-    await asSystem((tx) => store.setEmailUpdates(tx, v.userId, on));
-    return c.redirect("/me?ok=saved");
-  });
+const me: PageHandler = (io, req) => {
+  const { v } = req;
+  if (!signedIn(v)) return signIn(req.path);
+  return io
+    .as(v, (tx) =>
+      series(
+        () => io.store.categories(tx),
+        () => io.store.postsByAuthor(tx, v.userId),
+        () => io.store.allPosts(tx),
+        () => io.store.votedIds(tx, v.userId),
+        () => io.store.person(tx, v.userId),
+      ),
+    )
+    .then(([cats, mine, all, votedIds, person]) => {
+      const byId = new Map(cats.map((x) => [x.id, x]));
+      const body = mePage(v, mine, votedByMe(v, all, votedIds), person?.email_updates ?? true, byId, votedIds, io.now(), io.demo, flash(req));
+      return { title: "Your ideas", body, section: "me" };
+    });
+};
+
+const saveMe: PageHandler = (io, req) =>
+  req
+    .form()
+    .then((f) => io.system((tx) => io.store.setEmailUpdates(tx, req.v.userId, f.email_updates === "1")))
+    .then(() => redirect("/me?ok=saved"));
+
+export const boardRoutes = (app: Hono, on: On) => {
+  app.get("/", on.page((io, req) => boardFor(io, req)));
+  app.get("/b/:slug", on.page(category));
+  app.get("/roadmap", on.page(roadmapView));
+  app.get("/similar", on.page(similar));
+  app.get("/me", on.page(me));
+  app.post("/me", on.page(saveMe));
 };

@@ -46,6 +46,9 @@ export const addCategory = (tx: Tx, c: { slug: string; name: string }) =>
 
 export const renameCategory = (tx: Tx, id: number, name: string) => tx`update categories set name = ${name} where id = ${id}`;
 
+export const numberCategories = (tx: Tx, cats: readonly Category[]) =>
+  Promise.all(cats.map((x, n) => tx`update categories set position = ${n} where id = ${x.id}`));
+
 export const swapCategories = (tx: Tx, a: Category, b: Category) =>
   tx`update categories set position = case id when ${a.id} then ${b.position} when ${b.id} then ${a.position} end where id in (${a.id}, ${b.id})`;
 
@@ -218,3 +221,8 @@ export const keyFor = async (tx: Tx, key: string): Promise<ApiKey | undefined> =
 export const apiKeys = (tx: Tx) => tx<ApiKey[]>`select id, label, prefix, created_by, created_at, last_used_at from api_keys order by id desc`;
 
 export const revokeKey = (tx: Tx, id: number) => tx`delete from api_keys where id = ${id}`;
+
+export const wipeDemo = async (tx: Tx) => {
+  await tx`truncate api_keys, emails, entry_posts, entries, votes, comments, posts, people, categories restart identity cascade`;
+  await tx`update settings set accent = '#5b5bd6', review_new = false, email_from = '', timezone = 'America/New_York' where id = 1`;
+};
