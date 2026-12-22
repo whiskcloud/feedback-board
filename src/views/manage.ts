@@ -66,9 +66,9 @@ export const categoriesPage = (v: Viewer, cats: readonly Category[], counts: Rea
   </form>`,
   );
 
-export type KeysView = { keys: readonly ApiKey[] | undefined; newKey?: string; base: string; error?: string };
+export type KeysView = { keys: readonly ApiKey[] | undefined; newKey?: string; base: string; error?: string; now: Date };
 
-const keysPanel = (k: KeysView, now: Date) => html`
+const keysPanel = (k: KeysView) => html`
   <section class="panel" id="api">
     <h2 style="margin:0 0 6px;font-size:1.15rem">${icon.lock} API keys</h2>
     <p class="muted small" style="margin:0 0 16px">Scripts and AI agents use a key to do what staff do here: list and post ideas, reply, change statuses, merge, and publish the changelog. Anyone with a key can act as staff, so keep it secret.</p>
@@ -87,7 +87,7 @@ const keysPanel = (k: KeysView, now: Date) => html`
         : html`<ul class="list">${k.keys.map(
             (key) => html`<li>
         <span class="grow"><b>${key.label}</b><br><code class="small">${key.prefix}…</code></span>
-        <span class="muted small">${key.last_used_at ? `Used ${ago(key.last_used_at, now)}` : "Not used yet"} · made ${ago(key.created_at, now)}</span>
+        <span class="muted small">${key.last_used_at ? `Used ${ago(key.last_used_at, k.now)}` : "Not used yet"} · made ${ago(key.created_at, k.now)}</span>
         <form method="post" action="/manage/settings/keys/${key.id}/revoke" data-confirm="Revoke ${key.label}? Anything using it stops working."><button class="btn small ghost danger">${icon.trash} Revoke</button></form>
       </li>`,
           )}</ul>`}
@@ -130,7 +130,7 @@ export const settingsPage = (v: Viewer, s: Settings, waiting: number, flash?: st
     <span class="label">Sample data</span><button class="btn danger">${icon.trash} Remove sample data</button>
   </form>`
     : ""}
-  ${keys ? keysPanel(keys, new Date()) : ""}`,
+  ${keys ? keysPanel(keys) : ""}`,
   );
 
 export const emailsPage = (v: Viewer, emails: readonly Email[], now: Date, waiting: number) =>

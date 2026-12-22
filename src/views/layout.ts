@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { html, raw } from "hono/html";
 import type { HtmlEscapedString } from "hono/utils/html";
-import { demoOn } from "../demo.js";
 import { canModerate, displayName, isColor, signedIn, type Viewer } from "../model.js";
 import type { Settings } from "../store.js";
 import { icon } from "./icons.js";
@@ -14,12 +13,12 @@ export type Section = "ideas" | "roadmap" | "changelog" | "manage" | "me";
 
 export const ASSET_VERSION = createHash("sha256").update(css).update(js).digest("hex").slice(0, 10);
 
-type Page = { s: Settings; v: Viewer; title: string; section?: Section; body: Html; here?: string };
+type Page = { s: Settings; v: Viewer; demo: boolean; title: string; section?: Section; body: Html; here?: string };
 
 const current = (on: boolean) => (on ? raw(' aria-current="page"') : "");
 
-const demoBar = (v: Viewer, here: string) =>
-  !demoOn()
+const demoBar = (v: Viewer, here: string, demo: boolean) =>
+  !demo
     ? ""
     : html`<div class="demo-bar"><div class="wrap">
   ${v.userId.startsWith("demo-")
@@ -29,10 +28,10 @@ const demoBar = (v: Viewer, here: string) =>
       <form method="post" action="/demo/start?return=${encodeURIComponent(here)}"><button class="btn small light">Look around ${icon.right}</button></form>`}
 </div></div>`;
 
-export const layout = ({ s, v, title, section, body, here = "/" }: Page) => {
+export const layout = ({ s, v, demo, title, section, body, here = "/" }: Page) => {
   const accent = isColor(s.accent) ? s.accent : "#5b5bd6";
   return html`<!doctype html>
-<html lang="en"${demoOn() ? raw(" data-demo") : ""}>
+<html lang="en"${demo ? raw(" data-demo") : ""}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -45,7 +44,7 @@ export const layout = ({ s, v, title, section, body, here = "/" }: Page) => {
 <script src="/assets/app.js?v=${ASSET_VERSION}" defer></script>
 </head>
 <body>
-${demoBar(v, here)}
+${demoBar(v, here, demo)}
 <header class="site-header">
   <div class="wrap">
     <a class="brand" href="/"><span class="brand-dot"></span>${s.board_name}</a>

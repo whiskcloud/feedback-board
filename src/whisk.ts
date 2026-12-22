@@ -1,3 +1,4 @@
+//purity:shell
 import { Inngest } from "inngest";
 import pino from "pino";
 
@@ -34,7 +35,8 @@ export const identity = (h: (name: string) => string | undefined): Identity => (
 const appApi = (path: string) => env("WHISK_QUEUE_URL").replace(/\/events$/, "") + path;
 
 export const whiskApi = async <T>(path: string, body?: unknown): Promise<T> => {
-  if (!queueAvailable()) {
+  const connected = queueAvailable();
+  if (!connected) {
     log.info({ path, body: { ...(body as object), html: undefined } }, "local run: Whisk API call not made");
     return {} as T;
   }

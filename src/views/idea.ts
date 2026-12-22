@@ -33,6 +33,7 @@ export type IdeaView = {
   shippedIn: readonly Entry[];
   others: readonly Pick<Post, "id" | "title">[];
   now: Date;
+  demo: boolean;
   flash?: string;
   error?: string;
 };
@@ -142,7 +143,7 @@ export const ideaPage = (b: IdeaView) => html`
     </article>
     <aside class="side">
       <div class="card side-vote">
-        ${voteButton(b.v, b.post, b.voted, `/p/${b.post.id}`, true)}
+        ${voteButton(b.v, b.post, b.voted, `/p/${b.post.id}`, b.demo, true)}
         <dl class="facts">
           <dt>Status</dt><dd>${statusLabel[b.post.status]}</dd>
           ${b.cat ? html`<dt>Category</dt><dd>${b.cat.name}</dd>` : ""}

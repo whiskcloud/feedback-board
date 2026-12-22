@@ -19,6 +19,7 @@ export type BoardView = {
   latest: readonly Entry[];
   now: Date;
   here: string;
+  demo: boolean;
   flash?: string;
 };
 
@@ -66,7 +67,7 @@ export const boardPage = (b: BoardView) => {
       </form>
       ${b.posts.length === 0
         ? empty(b.q || b.status ? "Nothing matches" : "No ideas yet", b.q || b.status ? html`<a class="btn" href="${base}">Clear</a>` : newIdea(b.v, b.current))
-        : html`<div class="posts">${b.posts.map((p) => postRow(b.v, p, b.voted.has(p.id), catMap, b.now, b.here))}</div>`}
+        : html`<div class="posts">${b.posts.map((p) => postRow(b.v, p, b.voted.has(p.id), catMap, b.now, b.here, b.demo))}</div>`}
     </section>
     <aside class="side">
       <div class="card cats-card">
@@ -119,7 +120,7 @@ export const roadmapPage = (s: Settings, columns: readonly { status: Status; pos
   </div>
 </div>`;
 
-export const mePage = (v: Viewer, mine: readonly Post[], voted: readonly Post[], emailUpdates: boolean, cats: ReadonlyMap<number, Category>, votedIds: ReadonlySet<number>, now: Date, flash?: string) => html`
+export const mePage = (v: Viewer, mine: readonly Post[], voted: readonly Post[], emailUpdates: boolean, cats: ReadonlyMap<number, Category>, votedIds: ReadonlySet<number>, now: Date, demo: boolean, flash?: string) => html`
 <div class="wrap">
   <section class="page-head spread">
     <div><h1>Your ideas</h1><p>${v.email}</p></div>
@@ -129,9 +130,9 @@ export const mePage = (v: Viewer, mine: readonly Post[], voted: readonly Post[],
   <div class="board">
     <section class="stack">
       <h2>Posted</h2>
-      ${mine.length === 0 ? empty("Nothing posted yet", html`<a class="btn primary" href="/new">${icon.plus} Post an idea</a>`) : html`<div class="posts">${mine.map((p) => postRow(v, p, votedIds.has(p.id), cats, now, "/me"))}</div>`}
+      ${mine.length === 0 ? empty("Nothing posted yet", html`<a class="btn primary" href="/new">${icon.plus} Post an idea</a>`) : html`<div class="posts">${mine.map((p) => postRow(v, p, votedIds.has(p.id), cats, now, "/me", demo))}</div>`}
       <h2>Voted for</h2>
-      ${voted.length === 0 ? empty("No votes yet", html`<a class="btn" href="/">See the ideas</a>`) : html`<div class="posts">${voted.map((p) => postRow(v, p, true, cats, now, "/me"))}</div>`}
+      ${voted.length === 0 ? empty("No votes yet", html`<a class="btn" href="/">See the ideas</a>`) : html`<div class="posts">${voted.map((p) => postRow(v, p, true, cats, now, "/me", demo))}</div>`}
     </section>
     <aside class="side">
       <form class="card" method="post" action="/me">

@@ -1,6 +1,6 @@
 import { escape } from "./markdown.js";
 import { labelText, statusLabel, type Entry, type Person, type Post, type Status } from "./model.js";
-import type { Settings } from "./store.js";
+import type { Email, Settings } from "./store.js";
 
 export type Mail = { readonly to: string; readonly subject: string; readonly html: string; readonly text: string };
 
@@ -22,6 +22,10 @@ ${lines.map((l) => `<p style="font-size:16px;line-height:1.55;margin:0 0 12px;co
   const text = [heading, "", ...lines, "", `${button.label}: ${base}${button.href}`, "", `Email settings: ${base}/me`].join("\n");
   return { html, text };
 };
+
+export const pending = (e: Email | undefined) => (e && e.status === "pending" ? e : undefined);
+
+export const sender = (s: Pick<Settings, "board_name" | "email_from">) => (s.email_from ? `"${s.board_name.replace(/["\\\r\n]/g, "")}" <${s.email_from}>` : undefined);
 
 export const postPath = (p: Pick<Post, "id">) => `/p/${p.id}`;
 

@@ -1,27 +1,32 @@
+//purity:shell
 import { Hono, type Context } from "hono";
 import * as actions from "./actions.js";
 import {
+  apiKeyIn,
+  badIdeas,
   categoryInput,
   categoryJson,
   commentInput,
   commentJson,
   entryInput,
   entryJson,
+  entryRefId,
   errors,
+  hiddenInput,
   ideaFilter,
   ideaInput,
   ideaJson,
   ideaPatch,
-  keyFrom,
+  jsonBody,
   keyViewer,
-  looksLikeKey,
+  liveIdea,
   mergeInput,
+  numericId,
   page,
   paginate,
   voteInput,
   voterJson,
   type ApiError,
-  type Result,
 } from "./apiModel.js";
 import { asSystem } from "./db.js";
 import { filterPosts, roadmap, sortPosts, uniqueSlug, type Category, type Entry, type Viewer } from "./model.js";
@@ -71,8 +76,8 @@ api.get("/", (c) =>
 api.use("*", async (c, next) => {
   c.header("Cache-Control", "no-store");
   // doctor: allow W092
-  const raw = keyFrom({ authorization: c.req.header("authorization"), xApiKey: c.req.header("x-api-key"), token: c.req.query("token") });
-  const key = looksLikeKey(raw) ? await asSystem((tx) => store.keyFor(tx, raw)) : undefined;
+  const raw = apiKeyIn({ authorization: c.req.header("authorization"), xApiKey: c.req.header("x-api-key"), token: c.req.query("token") });
+  const key = raw ? await asSystem((tx) => store.keyFor(tx, raw)) : undefined;
   if (!key) return fail(c, errors.key);
   c.set("actor", keyViewer(key));
   await next();
@@ -81,13 +86,10 @@ api.use("*", async (c, next) => {
 const actor = (c: Context<Env>) => c.get("actor");
 const base = () => publicUrl();
 
-const body = async (c: Context): Promise<Result<Record<string, unknown>>> => {
-  const b = await c.req.json().catch(() => undefined);
-  return b && typeof b === "object" && !Array.isArray(b) ? { ok: true, value: b as Record<string, unknown> } : { ok: false, error: errors.json };
-};
+const body = async (c: Context) => jsonBody(await c.req.json().catch(() => undefined));
 
 const pageOf = (c: Context) => page({ limit: c.req.query("limit"), offset: c.req.query("offset") });
-const idOf = (c: Context, name = "id") => (/^\d{1,9}$/.test(c.req.param(name) ?? "") ? Number(c.req.param(name)) : 0);
+const idOf = (c: Context, name = "id") => numericId(c.req.param(name) ?? "");
 const catMap = (cats: readonly Category[]) => new Map(cats.map((x) => [x.id, x]));
 
 const ideaOut = async (id: number) => {
@@ -95,10 +97,7 @@ const ideaOut = async (id: number) => {
   return post ? ideaJson(post, catMap(cats), base()) : undefined;
 };
 
-const liveIdea = async (c: Context) => {
-  const post = await asSystem((tx) => store.post(tx, idOf(c)));
-  return !post ? ({ ok: false, error: errors.idea } as const) : post.merged_into ? ({ ok: false, error: errors.merged } as const) : ({ ok: true, value: post } as const);
-};
+const liveIdeaOf = async (c: Context) => liveIdea(await asSystem((tx) => store.post(tx, idOf(c))));
 
 api.get("/ideas", async (c) => {
   const p = pageOf(c);
@@ -128,7 +127,7 @@ api.get("/ideas/:id", async (c) => {
 });
 
 api.patch("/ideas/:id", async (c) => {
-  const post = await liveIdea(c);
+  const post = await liveIdeaOf(c);
   if (!post.ok) return fail(c, post.error);
   const b = await body(c);
   if (!b.ok) return fail(c, b.error);
@@ -153,7 +152,7 @@ api.delete("/ideas/:id", async (c) => {
 });
 
 api.post("/ideas/:id/merge", async (c) => {
-  const post = await liveIdea(c);
+  const post = await liveIdeaOf(c);
   if (!post.ok) return fail(c, post.error);
   const b = await body(c);
   if (!b.ok) return fail(c, b.error);
@@ -176,7 +175,7 @@ api.get("/ideas/:id/comments", async (c) => {
 });
 
 api.post("/ideas/:id/comments", async (c) => {
-  const post = await liveIdea(c);
+  const post = await liveIdeaOf(c);
   if (!post.ok) return fail(c, post.error);
   const b = await body(c);
   if (!b.ok) return fail(c, b.error);
@@ -193,8 +192,9 @@ api.patch("/comments/:id", async (c) => {
   if (!comment) return fail(c, errors.comment);
   const b = await body(c);
   if (!b.ok) return fail(c, b.error);
-  if (typeof b.value.hidden !== "boolean") return fail(c, { status: 422, code: "HIDDEN_INVALID", message: "hidden must be true or false.", fix: 'Send {"hidden": true}.' });
-  const hidden = b.value.hidden;
+  const input = hiddenInput(b.value);
+  if (!input.ok) return fail(c, input.error);
+  const hidden = input.value;
   await asSystem(async (tx) => {
     await store.setCommentHidden(tx, comment.id, hidden);
     await store.recountComments(tx, comment.post_id);
@@ -222,7 +222,7 @@ api.get("/ideas/:id/votes", async (c) => {
 });
 
 api.post("/ideas/:id/votes", async (c) => {
-  const post = await liveIdea(c);
+  const post = await liveIdeaOf(c);
   if (!post.ok) return fail(c, post.error);
   const b = await body(c);
   if (!b.ok) return fail(c, b.error);
@@ -280,7 +280,8 @@ api.get("/roadmap", async (c) => {
 
 const entryIn = async (c: Context) => {
   const ref = c.req.param("id") ?? "";
-  return asSystem((tx) => (/^\d{1,9}$/.test(ref) ? store.entryById(tx, Number(ref)) : store.entryBySlug(tx, ref)));
+  const id = entryRefId(ref);
+  return asSystem((tx) => (id === undefined ? store.entryBySlug(tx, ref) : store.entryById(tx, id)));
 };
 const postIdsOf = async (ids: readonly number[]) => {
   const links = await asSystem((tx) => store.entryPostIds(tx, ids));
@@ -292,7 +293,6 @@ const unknownIdeas = async (ids: readonly number[]) => {
   const found = new Set((await asSystem((tx) => store.postsByIds(tx, ids))).map((p) => p.id));
   return ids.filter((id) => !found.has(id));
 };
-const badIdeas = (ids: readonly number[]): ApiError => ({ status: 422, code: "POST_IDS_INVALID", message: `No idea has the id ${ids.join(", ")}.`, fix: "GET /api/v1/ideas lists the ideas and their ids." });
 
 api.get("/changelog", async (c) => {
   const p = pageOf(c);

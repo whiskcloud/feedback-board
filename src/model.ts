@@ -71,6 +71,22 @@ export type Viewer = {
 
 export const anonymous: Viewer = { kind: "anonymous", userId: "", email: "", name: "", admin: false };
 
+type Caller = { audience: string; userId?: string; email?: string; name?: string; groups: readonly string[]; roles: readonly string[] };
+
+export const signedViewer = (id: Caller): Viewer | undefined => {
+  if (!id.userId || (id.audience !== "team" && id.audience !== "customer")) return undefined;
+  return {
+    kind: id.audience,
+    userId: id.userId,
+    email: id.email ?? "",
+    name: id.name ?? "",
+    admin: id.audience === "team" && (id.roles.includes("owner") || id.roles.includes("admin") || id.groups.includes("feedback-admins")),
+  };
+};
+
+export const guestViewer = (id: string): Viewer | undefined =>
+  /^[a-f0-9]{16}$/.test(id) ? { kind: "team", userId: `demo-guest-${id}`, email: "guest@example.com", name: "Guest", admin: true } : undefined;
+
 export const signedIn = (v: Viewer) => v.kind !== "anonymous" && v.userId !== "";
 export const isTeam = (v: Viewer) => v.kind === "team" && v.userId !== "";
 export const displayName = (v: Pick<Viewer, "name" | "email">) => v.name.trim() || v.email.split("@")[0] || "Someone";
@@ -84,6 +100,20 @@ export const canModerate = isTeam;
 export const canAdmin = (v: Viewer) => isTeam(v) && v.admin;
 export const canSeeComment = (v: Viewer, c: Pick<Comment, "kind" | "hidden">) => isTeam(v) || (c.kind !== "note" && !c.hidden);
 export const canDeleteComment = (v: Viewer, c: Pick<Comment, "author_id" | "kind">) => isTeam(v) || (signedIn(v) && c.author_id === v.userId && c.kind === "comment");
+
+export const seenBy = <P extends Pick<Post, "hidden" | "author_id">>(v: Viewer, p: P | undefined): P | undefined => (p && canSeePost(v, p) ? p : undefined);
+export const entryFor = <E extends Pick<Entry, "published_at">>(v: Viewer, e: E | undefined): E | undefined => (e && (e.published_at || isTeam(v)) ? e : undefined);
+
+export const replyTo = (v: Viewer, post: Pick<Post, "author_id">, note: boolean) => {
+  const team = canModerate(v);
+  const internal = note && team;
+  const to: "followers" | "author" | "nobody" = internal ? "nobody" : team ? "followers" : post.author_id !== v.userId ? "author" : "nobody";
+  return { team, internal, to };
+};
+
+export const unchanged = (post: Pick<Post, "status">, status: Status, note: string) => status === post.status && !note;
+
+export const statusOf = (v: unknown): Status | undefined => (isStatus(v) ? v : undefined);
 
 export const SORTS = ["trending", "top", "new"] as const;
 export type Sort = (typeof SORTS)[number];
@@ -103,7 +133,7 @@ const compare: Readonly<Record<Sort, (now: Date) => (a: Post, b: Post) => number
 
 export const sortPosts = (posts: readonly Post[], sort: Sort, now: Date): Post[] => {
   const by = compare[sort](now);
-  return [...posts].sort((a, b) => Number(b.pinned) - Number(a.pinned) || by(a, b));
+  return posts.toSorted((a, b) => Number(b.pinned) - Number(a.pinned) || by(a, b));
 };
 
 export type Filter = { readonly category?: number; readonly status?: Status | "open"; readonly q?: string };
@@ -127,7 +157,7 @@ export const roadmap = (posts: readonly Post[], now: Date, shippedDays = 60) =>
     posts: posts
       .filter((p) => p.status === status && p.merged_into === null && !p.hidden)
       .filter((p) => status !== "shipped" || now.getTime() - p.status_at.getTime() < shippedDays * 86_400_000)
-      .sort((a, b) => (status === "shipped" ? b.status_at.getTime() - a.status_at.getTime() : b.vote_count - a.vote_count || a.id - b.id)),
+      .toSorted((a, b) => (status === "shipped" ? b.status_at.getTime() - a.status_at.getTime() : b.vote_count - a.vote_count || a.id - b.id)),
   }));
 
 export const statusCounts = (posts: readonly Post[]): Readonly<Record<Status, number>> =>
@@ -171,7 +201,7 @@ export const similarPosts = (title: string, posts: readonly Post[], limit = 4, t
     : open
         .map((p) => ({ p, score: similarity(title, p.title, weight) }))
         .filter((s) => s.score >= threshold)
-        .sort((a, b) => b.score - a.score || b.p.vote_count - a.p.vote_count)
+        .toSorted((a, b) => b.score - a.score || b.p.vote_count - a.p.vote_count)
         .slice(0, limit)
         .map((s) => s.p);
 };
@@ -182,6 +212,33 @@ export const recipients = (people: readonly Person[], followerIds: readonly stri
   const wanted = new Set(followerIds.filter((id) => id !== actorId));
   return people.filter((p) => wanted.has(p.user_id) && p.email_updates && validEmail(p.email)).filter((p, i, all) => all.findIndex((q) => q.email.toLowerCase() === p.email.toLowerCase()) === i);
 };
+
+export const recipientPosts = <P>(followers: readonly { post: P; ids: readonly string[] }[], people: readonly Person[], actorId: string) => {
+  const reached = followers.map((f) => ({ post: f.post, to: recipients(people, f.ids, actorId) }));
+  const everyone = [...new Map(reached.flatMap((r) => r.to).map((p) => [p.user_id, p])).values()];
+  return everyone.map((to) => ({ to, posts: reached.filter((r) => r.to.some((p) => p.user_id === to.user_id)).map((r) => r.post) }));
+};
+
+export const claimsPlaceholder = (v: Pick<Viewer, "userId" | "email">): string | undefined => {
+  if (!v.userId || !v.email) return undefined;
+  const placeholder = placeholderId(v.email);
+  return v.userId === placeholder ? undefined : placeholder;
+};
+
+export const move = (cats: readonly Category[], id: number, up: boolean): readonly [Category, Category] | undefined => {
+  const i = cats.findIndex((x) => x.id === id);
+  const j = up ? i - 1 : i + 1;
+  return i >= 0 && j >= 0 && j < cats.length ? [{ ...cats[i]!, position: i }, { ...cats[j]!, position: j }] : undefined;
+};
+
+export const boardQuery = (q: { sort?: string; status?: string; q?: string }) => ({
+  sort: isSort(q.sort) ? q.sort : ("trending" as const),
+  status: q.status === "open" || isStatus(q.status) ? (q.status as Status | "open") : undefined,
+  q: (q.q ?? "").trim().slice(0, 100),
+});
+
+export const categoryCounts = (cats: readonly Category[], posts: readonly Post[]) =>
+  new Map<number | "all", number>([["all", posts.length], ...cats.map((cat) => [cat.id, posts.filter((p) => p.category_id === cat.id).length] as const)]);
 
 export const mergeVotes = (from: { readonly author_id: string; readonly voters: readonly string[] }, intoVoters: readonly string[]): string[] => {
   const have = new Set(intoVoters);

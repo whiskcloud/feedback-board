@@ -1,3 +1,4 @@
+//purity:shell
 import { demoFunctions } from "./demo.js";
 import { emailFailed, sendEmailNow } from "./events.js";
 import { inngest } from "./whisk.js";

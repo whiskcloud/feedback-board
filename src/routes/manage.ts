@@ -1,26 +1,23 @@
-import type { Context, Hono } from "hono";
+//purity:shell
+import type { Context, Hono, Next } from "hono";
 import { asSystem } from "../db.js";
-import { demoOn } from "../demo.js";
-import { canAdmin, canModerate, displayName, isColor, uniqueSlug, validEmail } from "../model.js";
+import { demo } from "../demo.js";
+import { settingsError, settingsValues, text } from "../input.js";
+import { canAdmin, canModerate, displayName, move, uniqueSlug } from "../model.js";
 import * as store from "../store.js";
 import { categoriesPage, emailsPage, settingsPage, waitingPage, type KeysView } from "../views/manage.js";
-import { as, flash, forbidden, form, idParam, render, text, viewer } from "../web.js";
+import { as, flash, forbidden, form, idParam, render, viewer } from "../web.js";
 import { log, publicUrl } from "../whisk.js";
 
 const waitingCount = async (c: Context) => (await as(c, store.allPosts)).filter((p) => p.hidden).length;
 
-const validZone = (tz: string) => {
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: tz });
-    return true;
-  } catch {
-    return false;
-  }
-};
-
 export const manageRoutes = (app: Hono) => {
-  app.use("/manage/*", async (c, next) => (canModerate(viewer(c)) ? next() : forbidden(c)));
-  app.use("/manage", async (c, next) => (canModerate(viewer(c)) ? next() : forbidden(c)));
+  const staffOnly = async (c: Context, next: Next) => {
+    const staff = canModerate(viewer(c));
+    return staff ? next() : forbidden(c);
+  };
+  app.use("/manage/*", staffOnly);
+  app.use("/manage", staffOnly);
 
   app.get("/manage", async (c) => {
     const hidden = (await as(c, store.allPosts)).filter((p) => p.hidden);
@@ -49,11 +46,10 @@ export const manageRoutes = (app: Hono) => {
     const up = (await form(c)).dir === "up";
     await asSystem(async (tx) => {
       const cats = await store.categories(tx);
-      const i = cats.findIndex((x) => x.id === idParam(c));
-      const j = up ? i - 1 : i + 1;
-      if (i >= 0 && j >= 0 && j < cats.length) {
+      const swap = move(cats, idParam(c), up);
+      if (swap) {
         await Promise.all(cats.map((x, n) => tx`update categories set position = ${n} where id = ${x.id}`));
-        await store.swapCategories(tx, { ...cats[i]!, position: i }, { ...cats[j]!, position: j });
+        await store.swapCategories(tx, ...swap);
       }
     });
     return c.redirect("/manage/categories");
@@ -67,6 +63,7 @@ export const manageRoutes = (app: Hono) => {
   const keysView = async (c: Context, extra: Partial<KeysView> = {}): Promise<KeysView> => ({
     keys: await as(c, store.apiKeys).catch((err) => (log.error({ err: String(err) }, "could not load API keys"), undefined)),
     base: publicUrl(),
+    now: new Date(),
     ...extra,
   });
 
@@ -74,13 +71,15 @@ export const manageRoutes = (app: Hono) => {
     render(c, "Settings", settingsPage(viewer(c), await as(c, store.settings), await waitingCount(c), flash(c), undefined, await keysView(c, extra)), { section: "manage", status });
 
   app.get("/manage/settings", async (c) => {
-    if (!canAdmin(viewer(c))) return forbidden(c);
+    const admin = canAdmin(viewer(c));
+    if (!admin) return forbidden(c);
     return settingsView(c);
   });
 
   app.post("/manage/settings/keys", async (c) => {
     const v = viewer(c);
-    if (!canAdmin(v)) return forbidden(c);
+    const admin = canAdmin(v);
+    if (!admin) return forbidden(c);
     const label = text((await form(c)).label, 80);
     if (!label) return settingsView(c, { error: "Give the key a name." }, 400);
     const key = await asSystem((tx) => store.createKey(tx, label, v.email ? `${displayName(v)} <${v.email}>` : displayName(v)));
@@ -88,34 +87,30 @@ export const manageRoutes = (app: Hono) => {
   });
 
   app.post("/manage/settings/keys/:id/revoke", async (c) => {
-    if (!canAdmin(viewer(c))) return forbidden(c);
+    const admin = canAdmin(viewer(c));
+    if (!admin) return forbidden(c);
     await asSystem((tx) => store.revokeKey(tx, idParam(c)));
     return c.redirect("/manage/settings?ok=revoked#api");
   });
 
   app.post("/manage/settings", async (c) => {
     const v = viewer(c);
-    if (!canAdmin(v)) return forbidden(c);
-    if (demoOn()) return c.redirect("/manage/settings?ok=demo");
+    const admin = canAdmin(v);
+    if (!admin) return forbidden(c);
+    if (demo) return c.redirect("/manage/settings?ok=demo");
     const f = await form(c);
     const old = await as(c, store.settings);
-    const s: store.Settings = {
-      board_name: text(f.board_name, 60) || old.board_name,
-      tagline: text(f.tagline, 200),
-      accent: isColor(text(f.accent, 7)) ? text(f.accent, 7) : old.accent,
-      review_new: f.review_new === "1",
-      email_from: text(f.email_from, 254),
-      timezone: validZone(text(f.timezone, 60)) ? text(f.timezone, 60) : old.timezone,
-      has_sample: old.has_sample,
-    };
-    if (s.email_from && !validEmail(s.email_from)) return render(c, "Settings", settingsPage(v, s, await waitingCount(c), undefined, "That email doesn't look right.", await keysView(c)), { section: "manage", status: 400 });
+    const s = settingsValues(f, old);
+    const error = settingsError(s);
+    if (error) return render(c, "Settings", settingsPage(v, s, await waitingCount(c), undefined, error, await keysView(c)), { section: "manage", status: 400 });
     await asSystem((tx) => store.saveSettings(tx, s));
     return c.redirect("/manage/settings?ok=saved");
   });
 
   app.post("/manage/sample/remove", async (c) => {
-    if (!canAdmin(viewer(c))) return forbidden(c);
-    if (demoOn()) return c.redirect("/manage/settings?ok=demo");
+    const admin = canAdmin(viewer(c));
+    if (!admin) return forbidden(c);
+    if (demo) return c.redirect("/manage/settings?ok=demo");
     await asSystem(store.removeSample);
     return c.redirect("/?ok=deleted");
   });

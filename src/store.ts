@@ -1,3 +1,4 @@
+//purity:shell
 import { createHash, randomBytes } from "node:crypto";
 import type { Tx } from "./db.js";
 import { KEY_PREFIX } from "./apiModel.js";
@@ -59,7 +60,7 @@ export const allPosts = (tx: Tx) => tx<Post[]>`select ${postCols(tx)} from posts
 export const post = async (tx: Tx, id: number): Promise<Post | undefined> => (await tx<Post[]>`select ${postCols(tx)} from posts where id = ${id}`)[0];
 
 export const postsByIds = (tx: Tx, ids: readonly number[]) =>
-  ids.length === 0 ? Promise.resolve([] as Post[]) : tx<Post[]>`select ${postCols(tx)} from posts where id in ${tx(ids)}`;
+  ids.length ? tx<Post[]>`select ${postCols(tx)} from posts where id in ${tx(ids)}` : Promise.resolve([] as Post[]);
 
 export const postsByAuthor = (tx: Tx, authorId: string) =>
   tx<Post[]>`select ${postCols(tx)} from posts where author_id = ${authorId} and merged_into is null order by id desc limit 200`;
@@ -118,10 +119,10 @@ export const voters = (tx: Tx, postId: number) =>
     from votes v left join people p on p.user_id = v.user_id where v.post_id = ${postId} order by v.created_at desc limit 500`;
 
 export const moveVotes = (tx: Tx, from: number, into: number, userIds: readonly string[]) =>
-  userIds.length === 0
-    ? Promise.resolve()
-    : // doctor: allow W098
-      tx`insert into votes (post_id, user_id, added_by) select ${into}, unnest(${tx.array(userIds as string[])}::text[]), 'merge' on conflict do nothing`.then(() => tx`delete from votes where post_id = ${from}`);
+  userIds.length
+    ? // doctor: allow W098
+      tx`insert into votes (post_id, user_id, added_by) select ${into}, unnest(${tx.array(userIds as string[])}::text[]), 'merge' on conflict do nothing`.then(() => tx`delete from votes where post_id = ${from}`)
+    : Promise.resolve();
 
 export const followerIds = async (tx: Tx, postId: number) =>
   (
@@ -131,7 +132,7 @@ export const followerIds = async (tx: Tx, postId: number) =>
   ).map((r) => r.user_id);
 
 export const people = (tx: Tx, ids: readonly string[]) =>
-  ids.length === 0 ? Promise.resolve([] as Person[]) : tx<Person[]>`select user_id, email, name, email_updates from people where user_id in ${tx(ids)}`;
+  ids.length ? tx<Person[]>`select user_id, email, name, email_updates from people where user_id in ${tx(ids)}` : Promise.resolve([] as Person[]);
 
 export const person = async (tx: Tx, userId: string): Promise<Person | undefined> =>
   (await tx<Person[]>`select user_id, email, name, email_updates from people where user_id = ${userId}`)[0];
@@ -178,11 +179,11 @@ export const deleteEntry = (tx: Tx, id: number) => tx`delete from entries where 
 
 export const setEntryPosts = async (tx: Tx, id: number, postIds: readonly number[]) => {
   await tx`delete from entry_posts where entry_id = ${id}`;
-  if (postIds.length > 0) await tx`insert into entry_posts (entry_id, post_id) select ${id}, unnest(${tx.array(postIds as number[])}::int[]) on conflict do nothing`;
+  if (postIds.length) await tx`insert into entry_posts (entry_id, post_id) select ${id}, unnest(${tx.array(postIds as number[])}::int[]) on conflict do nothing`;
 };
 
 export const entryPostIds = async (tx: Tx, ids: readonly number[]) =>
-  ids.length === 0 ? [] : tx<{ entry_id: number; post_id: number }[]>`select entry_id, post_id from entry_posts where entry_id in ${tx(ids)}`;
+  ids.length ? tx<{ entry_id: number; post_id: number }[]>`select entry_id, post_id from entry_posts where entry_id in ${tx(ids)}` : [];
 
 export const entriesForPost = (tx: Tx, postId: number) =>
   tx<Entry[]>`select ${entryCols(tx)} from entries e where published_at is not null and exists (select 1 from entry_posts ep where ep.entry_id = e.id and ep.post_id = ${postId}) order by published_at desc`;

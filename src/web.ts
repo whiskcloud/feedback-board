@@ -1,23 +1,15 @@
+//purity:shell
 import type { Context } from "hono";
 import { dbFor, type Caller, type Tx } from "./db.js";
-import { demoViewer } from "./demo.js";
-import { anonymous, type Viewer } from "./model.js";
+import { demo, demoViewer } from "./demo.js";
+import { posInt } from "./input.js";
+import { anonymous, signedViewer, type Viewer } from "./model.js";
 import * as store from "./store.js";
 import { layout, type Html, type Section } from "./views/layout.js";
 import { message } from "./views/parts.js";
 import { identity } from "./whisk.js";
 
-export const viewer = (c: Context): Viewer => {
-  const id = identity((n) => c.req.header(n));
-  if (!id.userId || (id.audience !== "team" && id.audience !== "customer")) return demoViewer(c) ?? anonymous;
-  return {
-    kind: id.audience,
-    userId: id.userId,
-    email: id.email ?? "",
-    name: id.name ?? "",
-    admin: id.audience === "team" && (id.roles.includes("owner") || id.roles.includes("admin") || id.groups.includes("feedback-admins")),
-  };
-};
+export const viewer = (c: Context): Viewer => signedViewer(identity((n) => c.req.header(n))) ?? demoViewer(c) ?? anonymous;
 
 export const callerOf = (v: Viewer): Caller => ({ audience: v.kind, userId: v.userId });
 
@@ -25,7 +17,7 @@ export const as = <T>(c: Context, fn: (tx: Tx) => Promise<T>) => dbFor(callerOf(
 
 export const render = async (c: Context, title: string, body: Html, opts: { section?: Section; status?: 200 | 400 | 403 | 404 } = {}) => {
   const s = await as(c, store.settings);
-  return c.html(layout({ s, v: viewer(c), title, section: opts.section, body, here: c.req.path }), opts.status ?? 200);
+  return c.html(layout({ s, v: viewer(c), demo, title, section: opts.section, body, here: c.req.path }), opts.status ?? 200);
 };
 
 export const notFound = (c: Context, what = "page") =>
@@ -50,10 +42,4 @@ const flashes: Readonly<Record<string, string>> = {
 export const flash = (c: Context) => flashes[c.req.query("ok") ?? ""];
 
 export const form = async (c: Context) => (await c.req.parseBody()) as Record<string, string | File | undefined>;
-export const text = (v: unknown, max: number) => (typeof v === "string" ? v.replace(/\r\n/g, "\n").trim().slice(0, max) : "");
-export const posInt = (v: unknown) => {
-  const n = Number(v);
-  return Number.isInteger(n) && n > 0 && n < 2_147_483_647 ? n : 0;
-};
 export const idParam = (c: Context, name = "id") => posInt(c.req.param(name));
-export const back = (v: unknown, fallback: string) => (typeof v === "string" && /^\/(?!\/)/.test(v) ? v : fallback);

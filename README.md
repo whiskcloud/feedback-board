@@ -121,6 +121,7 @@ The code is small and plain on purpose.
 ```
 src/model.ts       every decision, as pure functions: who may do what, sorting, trending,
                    similar ideas, who gets emailed, merging. Start here.
+src/input.ts       what a request's fields mean, as pure functions
 src/store.ts       one small SQL query per function
 src/routes/        the pages and actions: board, ideas, changelog, manage
 src/views/         HTML (hono/html, escaped by default), styles.ts, scripts.ts, icons.ts

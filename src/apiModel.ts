@@ -16,6 +16,11 @@ export const keyFrom = (h: { authorization?: string; xApiKey?: string; token?: s
   return (h.xApiKey ?? h.token ?? "").trim();
 };
 
+export const apiKeyIn = (h: Parameters<typeof keyFrom>[0]): string | undefined => {
+  const raw = keyFrom(h);
+  return looksLikeKey(raw) ? raw : undefined;
+};
+
 export const keyViewer = (k: { id: number; label: string }): Viewer => ({ kind: "team", userId: `api-key-${k.id}`, email: "", name: k.label, admin: false });
 
 export type ApiError = { readonly status: 400 | 401 | 403 | 404 | 409 | 422; readonly code: string; readonly message: string; readonly fix: string };
@@ -35,6 +40,18 @@ export const errors = {
   merged: { status: 409, code: "IDEA_MERGED", message: "That idea was merged into another one.", fix: "Use the idea in merged_into instead." },
   published: { status: 409, code: "ENTRY_PUBLISHED", message: "That entry is already published.", fix: "Nothing to do. PATCH it to change its wording." },
 } as const satisfies Record<string, ApiError>;
+
+export const jsonBody = (b: unknown): Result<Record<string, unknown>> => (b && typeof b === "object" && !Array.isArray(b) ? ok(b as Record<string, unknown>) : { ok: false, error: errors.json });
+
+export const liveIdea = (post: Post | undefined): Result<Post> => (!post ? { ok: false, error: errors.idea } : post.merged_into ? { ok: false, error: errors.merged } : ok(post));
+
+export const numericId = (v: string) => (/^\d{1,9}$/.test(v) ? Number(v) : 0);
+export const entryRefId = (ref: string) => (/^\d{1,9}$/.test(ref) ? Number(ref) : undefined);
+
+export const hiddenInput = (b: Readonly<Record<string, unknown>>): Result<boolean> =>
+  typeof b.hidden === "boolean" ? ok(b.hidden) : no(422, "HIDDEN_INVALID", "hidden must be true or false.", 'Send {"hidden": true}.');
+
+export const badIdeas = (ids: readonly number[]): ApiError => ({ status: 422, code: "POST_IDS_INVALID", message: `No idea has the id ${ids.join(", ")}.`, fix: "GET /api/v1/ideas lists the ideas and their ids." });
 
 export type Page = { readonly limit: number; readonly offset: number };
 const wholeNumber = (v: string) => (/^\d{1,9}$/.test(v) ? Number(v) : NaN);

@@ -1,3 +1,4 @@
+//purity:shell
 import { asSystem, type Tx } from "./db.js";
 import type { Label, Status } from "./model.js";
 
@@ -136,55 +137,66 @@ const ENTRIES: readonly { title: string; label: Label; days: number; body: strin
   },
 ];
 
-const ago = (days: number) => new Date(Date.now() - days * 86_400_000 - Math.round(days * 3_100_000));
+const ago = (now: Date, days: number) => new Date(now.getTime() - days * 86_400_000 - Math.round(days * 3_100_000));
+
+const sampleId = (i: number) => `sample-${String(i).padStart(3, "0")}`;
+const team = { id: "sample-team", name: "Alex from Acme" };
+
+const sampleVoters = (idea: SampleIdea) =>
+  [idea.by, ...Array.from({ length: NAMES.length }, (_, i) => (idea.by + 3 + i * 7) % NAMES.length)].filter((v, i, all) => all.indexOf(v) === i).slice(0, Math.min(idea.votes, NAMES.length));
+
+const entrySlug = (title: string) => title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 
 const addCategories = (tx: Tx) =>
   tx`insert into categories (slug, name, position) select * from unnest(${tx.array(CATEGORIES.map((c) => c.slug))}::text[], ${tx.array(CATEGORIES.map((c) => c.name))}::text[], ${tx.array(CATEGORIES.map((_, i) => i))}::int[])`;
 
-const sample = async (tx: Tx) => {
+const addComment = (tx: Tx, now: Date, postId: number, c: SampleComment) => {
+  const byTeam = c.by === "team";
+  return c.status
+    ? tx`insert into comments (post_id, author_id, author_name, team, kind, status, body, created_at) values (${postId}, ${team.id}, ${team.name}, true, 'status', ${c.status}, ${c.body}, ${ago(now, c.days)})`
+    : tx`insert into comments (post_id, author_id, author_name, team, kind, body, created_at)
+          values (${postId}, ${byTeam ? team.id : sampleId(c.by as number)}, ${byTeam ? team.name : NAMES[c.by as number]!}, ${byTeam}, 'comment', ${c.body}, ${ago(now, c.days)})`;
+};
+
+const addIdea = async (tx: Tx, now: Date, cats: ReadonlyMap<string, number>, idea: SampleIdea) => {
+  const statusDays = idea.comments?.filter((c) => c.status).at(-1)?.days ?? idea.days;
+  const [row] = await tx<{ id: number }[]>`insert into posts (category_id, title, body, status, author_id, author_name, pinned, created_at, status_at, sample)
+      values (${cats.get(idea.cat) ?? null}, ${idea.title}, ${idea.body}, ${idea.status}, ${sampleId(idea.by)}, ${NAMES[idea.by]!}, ${idea.pinned ?? false}, ${ago(now, idea.days)}, ${ago(now, statusDays)}, true) returning id`;
+  const voters = sampleVoters(idea);
+  const extra = Math.max(0, idea.votes - voters.length);
+  const voterIds = [...voters.map(sampleId), ...Array.from({ length: extra }, (_, i) => `sample-extra-${row!.id}-${i}`)];
+  await tx`insert into votes (post_id, user_id, created_at) select ${row!.id}, unnest(${tx.array(voterIds)}::text[]), ${ago(now, idea.days / 2)}`;
+  for (const c of idea.comments ?? []) await addComment(tx, now, row!.id, c);
+  return row!.id;
+};
+
+const addIdeas = async (tx: Tx, now: Date, cats: ReadonlyMap<string, number>, [idea, ...rest]: readonly SampleIdea[]): Promise<[string, number][]> =>
+  idea ? [[idea.title, await addIdea(tx, now, cats, idea)], ...(await addIdeas(tx, now, cats, rest))] : [];
+
+const sample = async (tx: Tx, now: Date) => {
   await tx`update settings set board_name = 'Acme feedback', tagline = 'Tell us what would make Acme better. Vote for the ideas you want most.', has_sample = true where id = 1`;
-  const sampleId = (i: number) => `sample-${String(i).padStart(3, "0")}`;
-  const team = { id: "sample-team", name: "Alex from Acme" };
   await tx`insert into people (user_id, email, name, email_updates, sample)
     select *, true from unnest(${tx.array(NAMES.map((_, i) => sampleId(i)))}::text[], ${tx.array(NAMES.map((n) => `${n.split(" ")[0]!.toLowerCase()}@example.com`))}::text[], ${tx.array([...NAMES])}::text[], ${tx.array(NAMES.map(() => false))}::bool[])`;
   const cats = new Map((await tx<{ id: number; slug: string }[]>`select id, slug from categories`).map((c) => [c.slug, c.id]));
-  const ids = new Map<string, number>();
-  for (const idea of IDEAS) {
-    const statusDays = idea.comments?.filter((c) => c.status).at(-1)?.days ?? idea.days;
-    const [row] = await tx<{ id: number }[]>`insert into posts (category_id, title, body, status, author_id, author_name, pinned, created_at, status_at, sample)
-      values (${cats.get(idea.cat) ?? null}, ${idea.title}, ${idea.body}, ${idea.status}, ${sampleId(idea.by)}, ${NAMES[idea.by]!}, ${idea.pinned ?? false}, ${ago(idea.days)}, ${ago(statusDays)}, true) returning id`;
-    ids.set(idea.title, row!.id);
-    const voters = [idea.by, ...Array.from({ length: NAMES.length }, (_, i) => (idea.by + 3 + i * 7) % NAMES.length)].filter((v, i, all) => all.indexOf(v) === i).slice(0, Math.min(idea.votes, NAMES.length));
-    const extra = Math.max(0, idea.votes - voters.length);
-    const voterIds = [...voters.map(sampleId), ...Array.from({ length: extra }, (_, i) => `sample-extra-${row!.id}-${i}`)];
-    await tx`insert into votes (post_id, user_id, created_at) select ${row!.id}, unnest(${tx.array(voterIds)}::text[]), ${ago(idea.days / 2)}`;
-    for (const c of idea.comments ?? []) {
-      const byTeam = c.by === "team";
-      if (c.status)
-        await tx`insert into comments (post_id, author_id, author_name, team, kind, status, body, created_at) values (${row!.id}, ${team.id}, ${team.name}, true, 'status', ${c.status}, ${c.body}, ${ago(c.days)})`;
-      else
-        await tx`insert into comments (post_id, author_id, author_name, team, kind, body, created_at)
-          values (${row!.id}, ${byTeam ? team.id : sampleId(c.by as number)}, ${byTeam ? team.name : NAMES[c.by as number]!}, ${byTeam}, 'comment', ${c.body}, ${ago(c.days)})`;
-    }
-  }
+  const ids = new Map(await addIdeas(tx, now, cats, IDEAS));
   await tx`insert into comments (post_id, author_id, author_name, team, kind, body, created_at)
-    values (${ids.get("Dark mode")!}, ${team.id}, ${team.name}, true, 'note', 'Three enterprise trials asked for this on calls last week.', ${ago(8)})`;
+    values (${ids.get("Dark mode")!}, ${team.id}, ${team.name}, true, 'note', 'Three enterprise trials asked for this on calls last week.', ${ago(now, 8)})`;
   await tx`update posts p set vote_count = (select count(*) from votes v where v.post_id = p.id),
     comment_count = (select count(*) from comments c where c.post_id = p.id and c.kind = 'comment' and not c.hidden)`;
   for (const e of ENTRIES) {
-    const slug = e.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-    const [row] = await tx<{ id: number }[]>`insert into entries (slug, title, body, label, published_at, created_at, sample) values (${slug}, ${e.title}, ${e.body}, ${e.label}, ${ago(e.days)}, ${ago(e.days)}, true) returning id`;
+    const [row] = await tx<{ id: number }[]>`insert into entries (slug, title, body, label, published_at, created_at, sample) values (${entrySlug(e.title)}, ${e.title}, ${e.body}, ${e.label}, ${ago(now, e.days)}, ${ago(now, e.days)}, true) returning id`;
     for (const t of e.ships) await tx`insert into entry_posts (entry_id, post_id) values (${row!.id}, ${ids.get(t)!})`;
   }
   await tx`insert into entries (slug, title, body, label, sample) values ('recurring-invoices', 'Recurring invoices', 'Set any invoice to repeat monthly, quarterly or yearly.', 'new', true)`;
 };
 
-export const seed = (opts: { sample: boolean } = { sample: true }) =>
+export const seed = (now: Date, opts: { sample: boolean } = { sample: true }) =>
   asSystem(async (tx) => {
     // doctor: allow W098
     const [row] = await tx<{ n: number }[]>`select (select count(*) from categories) + (select count(*) from posts) as n`;
-    if (Number(row?.n) > 0) return false;
+    const existing = Number(row?.n);
+    if (existing) return false;
     await addCategories(tx);
-    if (opts.sample) await sample(tx);
+    if (opts.sample) await sample(tx, now);
     return true;
   });

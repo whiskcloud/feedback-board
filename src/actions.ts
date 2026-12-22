@@ -1,14 +1,17 @@
+//purity:shell
 import { asSystem } from "./db.js";
 import { replyEmail, shippedEmail, statusEmail, type Mail } from "./emails.js";
 import { email } from "./events.js";
-import { canModerate, displayName, mergeVotes, placeholderId, recipients, uniqueSlug, type Entry, type Label, type Person, type Post, type Status, type Viewer } from "./model.js";
+import { canModerate, claimsPlaceholder, displayName, mergeVotes, placeholderId, recipientPosts, recipients, replyTo, uniqueSlug, type Entry, type Label, type Person, type Post, type Status, type Viewer } from "./model.js";
 import * as store from "./store.js";
 import { publicUrl } from "./whisk.js";
 
-export const remember = (v: Viewer) =>
-  v.userId && v.email && v.userId !== placeholderId(v.email)
-    ? asSystem((tx) => store.rememberPerson(tx, { user_id: v.userId, email: v.email, name: v.name }, placeholderId(v.email))).then(() => undefined)
+export const remember = (v: Viewer) => {
+  const placeholder = claimsPlaceholder(v);
+  return placeholder
+    ? asSystem((tx) => store.rememberPerson(tx, { user_id: v.userId, email: v.email, name: v.name }, placeholder)).then(() => undefined)
     : Promise.resolve();
+};
 
 export const customerByEmail = (address: string, name: string): Promise<Viewer> =>
   asSystem(async (tx) => {
@@ -45,16 +48,18 @@ export const postIdea = async (v: Viewer, values: { title: string; body: string;
 };
 
 export const addComment = async (v: Viewer, post: Post, body: string, note: boolean) => {
-  const team = canModerate(v);
-  const internal = note && team;
+  const { team, internal, to } = replyTo(v, post, note);
   await remember(v);
   const id = await asSystem(async (tx) => {
     const id = await store.addComment(tx, { post_id: post.id, author_id: v.userId, author_name: displayName(v), team, kind: internal ? "note" : "comment", body });
     await store.recountComments(tx, post.id);
     return id;
   });
-  if (team && !internal) await tell("reply", post.id, v.userId, (s, to) => replyEmail(s, publicUrl(), to, post, { name: displayName(v), team: true }, body));
-  else if (!internal && post.author_id !== v.userId) await tellAuthor(post.id, post.author_id, v, body);
+  await {
+    followers: () => tell("reply", post.id, v.userId, (s, person) => replyEmail(s, publicUrl(), person, post, { name: displayName(v), team: true }, body)),
+    author: () => tellAuthor(post.id, post.author_id, v, body),
+    nobody: () => Promise.resolve(),
+  }[to]();
   return id;
 };
 
@@ -98,10 +103,8 @@ const ship = async (entry: Entry, actor: Viewer) => {
     const people = await store.people(tx, [...new Set(followers.flatMap((f) => f.ids))]);
     return { s: await store.settings(tx), posts: followers, people };
   });
-  const byPerson = posts
-    .flatMap((f) => recipients(people, f.ids, actor.userId).map((to) => ({ to, post: f.post })))
-    .reduce((acc, { to, post }) => acc.set(to.user_id, { to, posts: [...(acc.get(to.user_id)?.posts ?? []), post] }), new Map<string, { to: Person; posts: Post[] }>());
-  if (byPerson.size) await email("shipped", [...byPerson.values()].map(({ to, posts }) => shippedEmail(s, publicUrl(), to, entry, posts)));
+  const told = recipientPosts(posts, people, actor.userId);
+  if (told.length) await email("shipped", told.map(({ to, posts }) => shippedEmail(s, publicUrl(), to, entry, posts)));
 };
 
 export type EntryValues = { title: string; body: string; label: Label; posts: readonly number[] };

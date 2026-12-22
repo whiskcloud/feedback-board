@@ -1,3 +1,4 @@
+//purity:shell
 import { build } from "esbuild";
 
 await build({
